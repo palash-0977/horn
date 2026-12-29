@@ -8,3 +8,6 @@ license = "MIT OR Apache-2.0"
 
 [profile.release]
 lto = true
+strip = true
+opt-level = "s"
+panic = "abort"

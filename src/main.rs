@@ -661,6 +661,9 @@ const RUNTIME: &str = r#"#include <stdio.h>
 #include <ctype.h>
 #include <math.h>
 #include <time.h>
+#if defined(_WIN32) && defined(__TINYC__)
+#define strtoll _strtoi64
+#endif
 #define ARRAY(n, t) typedef struct { t *d; long long len, cap; } n;
 ARRAY(arr_int, long long) ARRAY(arr_double, double) ARRAY(arr_float, float)
 ARRAY(arr_bool, bool) ARRAY(arr_string, const char *) ARRAY(arr_char, char)
@@ -1895,13 +1898,20 @@ fn run(path: &str) -> Result<i32, String> {
     let stem = out.join(source.file_stem().unwrap());
     let (c_file, binary) = (stem.with_extension("c"), stem.with_extension(env::consts::EXE_EXTENSION));
     fs::write(&c_file, c_code).map_err(|e| e.to_string())?;
-    // Use the C compiler named in CC, or the first of gcc, clang, cc that is installed.
+    // Use CC if set, else a compiler shipped next to horn, else one installed on this computer.
+    let here = env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let bundled = here.and_then(|d| ["tcc/tcc.exe", "mingw64/bin/gcc.exe"].iter().map(|x| d.join(x)).find(|p| p.exists()));
     let cc = env::var("CC").ok()
-        .or_else(|| ["gcc", "clang", "cc"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok()).map(String::from))
-        .ok_or("no C compiler found. Install GCC or Clang, then check with:  gcc --version")?;
+        .or_else(|| bundled.map(|p| p.display().to_string()))
+        .or_else(|| ["gcc", "clang", "cc", "tcc"].into_iter().find(|c| Command::new(c).arg(if *c == "tcc" { "-v" } else { "--version" }).output().is_ok()).map(String::from))
+        .ok_or("no C compiler found. Install GCC, Clang or TCC")?;
+    let name = Path::new(&cc).file_stem().and_then(|n| n.to_str()).unwrap_or("");
     let mut command = Command::new(&cc);
-    command.args(["-O3", "-fwrapv", "-w", "-o"]).arg(&binary).arg(&c_file);
-    if !cfg!(windows) { command.arg("-lm"); } else if cc.ends_with("gcc") { command.arg("-static"); }
+    // TCC does not understand the optimization options
+    if name == "tcc" { command.arg("-w"); } else { command.args(["-O3", "-fwrapv", "-w"]); }
+    if cfg!(windows) && name.ends_with("gcc") { command.arg("-static"); }
+    command.arg("-o").arg(&binary).arg(&c_file);
+    if !cfg!(windows) { command.arg("-lm"); }
     let status = command.status().map_err(|e| format!("cannot start the C compiler '{cc}': {e}"))?;
     if !status.success() { return Err("the C compiler failed".into()); }
     Ok(Command::new(&binary).status().map_err(|e| e.to_string())?.code().unwrap_or(1))
