@@ -1,6 +1,5 @@
 ![Horn logo](assets/horn-logo.png)
 
-![Horn logo](assets/horn-logo.png)
 
 # Horn
 
