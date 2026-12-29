@@ -1,0 +1,7 @@
+import "utils.horn"
+
+fn main {
+    greet()
+    greet("Ram")
+    println("Done".color("green"))
+}
