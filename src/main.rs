@@ -13,7 +13,7 @@ enum Tok { Int(i64), Num(f64), Str(String), Char(u8), Ident(String), Sym(&'stati
 #[derive(Clone)]
 struct Token { tok: Tok, pos: Pos }
 
-const SYMBOLS: [&str; 31] = ["++", "--", "+=", "-=", "->", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%",
+const SYMBOLS: [&str; 32] = ["...", "++", "--", "+=", "-=", "->", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%",
     "<", ">", "=", "!", "(", ")", "{", "}", "[", "]", ",", ":", ";", ".", "$"];
 
 fn lex(src: &str, errs: &mut Vec<Diag>) -> Vec<Token> {
@@ -131,6 +131,8 @@ enum Mode { Typed, Let, Var, Const }
 struct Decl { mode: Mode, ty: Option<Base>, list: bool, array: bool, size: Option<i64>, name: String, value: Option<Expr>, pos: Pos }
 
 enum Stmt {
+    Match(Expr, Vec<(Vec<Expr>, Vec<Stmt>)>, Vec<Stmt>),
+    Try(Vec<Stmt>, String, Vec<Stmt>, Pos),
     Dict(String, Option<Base>, Vec<(Expr, Expr)>, Pos),
     For(Expr, Box<Stmt>, Vec<Stmt>),
     Each(String, Expr, Vec<Stmt>, Pos),
@@ -150,12 +152,14 @@ enum Stmt {
 struct Func { name: String, params: Vec<(String, Ty, Pos, Option<Expr>)>, ret: Ty, body: Vec<Stmt>, pos: Pos }
 
 // ---------------- Parser ----------------
-const KEYWORDS: [&str; 30] = ["fn", "let", "var", "const", "if", "else", "while", "return", "print", "println",
+const TEXT_METHODS: [&str; 21] = ["upper", "lower", "small", "capitalize", "title", "swapcase", "reverse", "strip", "replace", "repeat",
+    "count", "find", "contains", "startswith", "endswith", "isdigit", "color", "bold", "underline", "split", "join"];
+const KEYWORDS: [&str; 33] = ["match", "try", "catch", "fn", "let", "var", "const", "if", "else", "while", "return", "print", "println",
     "true", "false", "nextline", "int", "double", "float", "bool", "string", "char", "list", "import", "table", "for", "in", "loop", "break", "continue", "struct", "dict", "design"];
 
 type Res<T> = Result<T, Diag>;
 
-struct Parser { t: Vec<Token>, i: usize, depth: usize, errs: Vec<Diag>, tables: bool,
+struct Parser { t: Vec<Token>, i: usize, depth: usize, errs: Vec<Diag>, tables: bool, dates: bool, times: bool, maths: bool, randoms: bool, methods: Vec<Func>,
     structs: Vec<(String, Vec<(String, Base)>)>, designs: Vec<(String, [String; 6])> }
 
 impl Parser {
@@ -231,7 +235,11 @@ impl Parser {
                 let at = self.pos();
                 match self.next() {
                     Tok::Ident(n) if n == "horntables" => { self.tables = true; Ok(()) }
-                    _ => self.fail(at, "unknown library", "the only library is  horntables"),
+                    Tok::Ident(n) if n == "horndate" => { self.dates = true; Ok(()) }
+                    Tok::Ident(n) if n == "horntime" => { self.times = true; Ok(()) }
+                    Tok::Ident(n) if n == "hornmath" => { self.maths = true; Ok(()) }
+                    Tok::Ident(n) if n == "hornrandom" => { self.randoms = true; Ok(()) }
+                    _ => self.fail(at, "unknown library", "the libraries are horntables, horndate, horntime, hornmath and hornrandom"),
                 }
             } else if self.eat("struct") {
                 self.struct_def()
@@ -251,6 +259,7 @@ impl Parser {
                 if self.i == start || self.is("}") { self.next(); }
             }
         }
+        funcs.append(&mut self.methods);
         (consts, funcs)
     }
 
@@ -264,6 +273,15 @@ impl Parser {
         while !self.eat("}") {
             if self.eat(",") || self.eat(";") { continue; }
             let at = self.pos();
+            if self.eat("fn") {
+                let mut f = self.func()?;
+                if TEXT_METHODS.contains(&f.name.as_str()) { return self.fail(f.pos, format!("'{}' is a built-in method name", f.name), "choose another name"); }
+                let own = one(Base::Struct(index));
+                f.params.insert(0, ("self".into(), own, f.pos, None));
+                f.name = format!("{name}__{}", f.name);
+                self.methods.push(f);
+                continue;
+            }
             let base = self.base()?;
             if matches!(base, Base::Struct(i) if i >= index) { return self.fail(at, "a struct can only contain structs defined above it", "move that struct higher"); }
             let field = self.name()?;
@@ -297,6 +315,13 @@ impl Parser {
         Ok(())
     }
 
+    // int, Student, list<int>, dict<int>
+    fn type_ref(&mut self) -> Res<Ty> {
+        if self.eat("list") { return Ok(Ty { base: self.list_type()?, array: true, list: true, dict: false }); }
+        if self.eat("dict") { return Ok(Ty { base: self.list_type()?, array: false, list: false, dict: true }); }
+        Ok(one(self.base()?))
+    }
+
     fn func(&mut self) -> Res<Func> {
         let pos = self.pos();
         let name = self.name()?;
@@ -304,24 +329,18 @@ impl Parser {
         if self.eat("(") {
             while !self.eat(")") {
                 let p = self.pos();
-                let first = self.pos();
                 // both  name: type  and  type name  work
-                let mut list = false;
-                let (n, b) = if self.eat("list") {
-                    list = true;
-                    let b = self.list_type()?;
-                    (self.name()?, b)
-                } else if matches!(self.peek(), Tok::Ident(s) if base_of(s).is_some()) {
-                    let b = self.base()?;
-                    (self.name()?, b)
-                } else {
+                let colon = self.t.get(self.i + 1).is_some_and(|t| t.tok == Tok::Sym(":"));
+                let (n, mut ty) = if colon {
                     let n = self.name()?;
-                    self.expect(":")?;
-                    list = self.eat("list");
-                    (n, if list { self.list_type()? } else { self.base()? })
+                    self.i += 1;
+                    (n, self.type_ref()?)
+                } else {
+                    let ty = self.type_ref()?;
+                    (self.name()?, ty)
                 };
-                let array = self.eat("[");
-                if array { self.expect("]")?; }
+                if self.eat("[") { self.expect("]")?; ty.array = true; }
+                let (array, list) = (ty.array, ty.list || ty.dict);
                 let default = if self.eat("=") { Some(self.expr(0)?) } else { None };
                 if let Some(d) = &default {
                     let literal = matches!(&d.kind, Kind::Int(_) | Kind::Num(_) | Kind::Str(_) | Kind::Char(_) | Kind::Bool(_))
@@ -330,11 +349,11 @@ impl Parser {
                 } else if params.iter().any(|x: &(String, Ty, Pos, Option<Expr>)| x.3.is_some()) {
                     return self.fail(p, "inputs with defaults must come last", "move this input before the ones that have a default");
                 }
-                params.push((n, Ty { base: b, array: array || list, list, dict: false }, if p.line > 0 { p } else { first }, default));
+                params.push((n, ty, p, default));
                 if !self.eat(",") { self.expect(")")?; break; }
             }
         }
-        let ret = if self.eat("->") { one(self.base()?) } else { one(Base::Void) };
+        let ret = if self.eat("->") { self.type_ref()? } else { one(Base::Void) };
         let body = self.block()?;
         Ok(Func { name, params, ret, body, pos })
     }
@@ -413,6 +432,12 @@ impl Parser {
             let name_pos = self.pos();
             let name = self.name()?;
             let mut rows = vec![];
+            // a dict returned by a function
+            if self.is("=") && !self.t.get(self.i + 1).is_some_and(|t| t.tok == Tok::Sym("{")) {
+                self.i += 1;
+                let value = Some(self.expr(0)?);
+                return Ok(Stmt::Decl(Decl { mode: Mode::Typed, ty: None, list: false, array: false, size: None, name, value, pos: name_pos }));
+            }
             if self.eat("=") {
                 self.expect("{")?;
                 while !self.eat("}") {
@@ -470,6 +495,26 @@ impl Parser {
             }
             return Ok(Stmt::Method(target, action, index, value, action_pos));
         }
+        if self.eat("match") {
+            let value = self.expr(0)?;
+            self.expect("{")?;
+            let (mut arms, mut other) = (vec![], vec![]);
+            while !self.eat("}") {
+                if self.eat(",") || self.eat(";") { continue; }
+                if self.eat("else") { other = self.block()?; continue; }
+                let mut values = vec![self.expr(0)?];
+                while self.eat(",") { values.push(self.expr(0)?); }
+                arms.push((values, self.block()?));
+            }
+            return Ok(Stmt::Match(value, arms, other));
+        }
+        if self.eat("try") {
+            let body = self.block()?;
+            self.expect("catch")?;
+            let name = if self.is("{") { "error".to_string() } else { self.name()? };
+            let at = self.pos();
+            return Ok(Stmt::Try(body, name, self.block()?, at));
+        }
         if self.eat("loop") { return Ok(Stmt::Loop(self.block()?)); }
         if self.eat("break") { return Ok(Stmt::Jump(true, pos)); }
         if self.eat("continue") { return Ok(Stmt::Jump(false, pos)); }
@@ -522,9 +567,12 @@ impl Parser {
             if let Some(change) = self.change(target)? { return Ok(change); }
             return self.fail(pos, "this cannot be changed like that", "use it on a variable");
         }
+        if matches!(&target.kind, Kind::Field(t, _) if matches!(&t.kind, Kind::Var(v) if v == "random")) {
+            return Ok(Stmt::Print(target, true, vec![]));
+        }
         if let Kind::Call(name, _) = &target.kind {
             if name == ".write" || name == ".append" { return Ok(Stmt::Call(target)); }
-            if let Some(method) = name.strip_prefix('.') {
+            if let Some(method) = name.strip_prefix('.').filter(|m| TEXT_METHODS.contains(m) || ["add", "remove", "replace", "ls", "rs", "sort", "clear"].contains(m)) {
                 if ["add", "remove", "replace", "ls", "rs", "sort", "clear"].contains(&method) {
                     return self.fail(target.pos, "list actions use square brackets", format!("write  name.{method}[...]"));
                 }
@@ -581,6 +629,12 @@ impl Parser {
             self.i += 1;
             let right = self.expr(level)?;
             left = Expr { pos, kind: Kind::Binary(op, Box::new(left), Box::new(right)) };
+        }
+        if min == 0 && self.is("...") {
+            let pos = self.pos();
+            self.i += 1;
+            let end = self.expr(0)?;
+            left = Expr { pos, kind: Kind::Call("...".into(), vec![left, end]) };
         }
         Ok(left)
     }
@@ -661,6 +715,18 @@ const RUNTIME: &str = r#"#include <stdio.h>
 #include <ctype.h>
 #include <math.h>
 #include <time.h>
+#include <setjmp.h>
+#define NEVER(a, b) 0
+#if defined(__clang__)
+#define TRY_SAFE __attribute__((optnone))
+#elif defined(__GNUC__)
+#define TRY_SAFE __attribute__((optimize("O0")))
+#else
+#define TRY_SAFE
+#endif
+static jmp_buf h_jump[200];
+static int h_depth = 0;
+static const char *h_error = "";
 #if defined(_WIN32) && defined(__TINYC__)
 #define strtoll _strtoi64
 #endif
@@ -700,7 +766,8 @@ static const char *join(const char *a, const char *b) {
     memcpy(r + x, b, y + 1);
     return r;
 }
-static void stop(const char *m, int line) { fflush(stdout); if (line) fprintf(stderr, "runtime error on line %d: %s\n", line, m); else fprintf(stderr, "runtime error: %s\n", m); exit(1); }
+static void stop(const char *m, int line) { if (h_depth > 0) { h_error = m; h_depth--; longjmp(h_jump[h_depth], 1); } fflush(stdout); if (line) fprintf(stderr, "runtime error on line %d: %s\n", line, m); else fprintf(stderr, "runtime error: %s\n", m); exit(1); }
+static void h_enter(int line) { if (h_depth >= 200) { h_depth = 0; stop("too many nested try blocks", line); } h_depth++; }
 static inline long long at(long long i, long long n, int line) { if (i < 0 || i >= n) stop("array index out of range", line); return i; }
 static void *room(long long n, size_t size) { void *p = malloc((size_t)(n ? n : 1) * size); if (!p) stop("out of memory", 0); return p; }
 static int cmp_string(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
@@ -893,7 +960,7 @@ static void map_set(map *m, const char *k, any v) {
     }
     m->v[i] = v;
 }
-static void no_key(const char *k, int line) { fflush(stdout); fprintf(stderr, "runtime error on line %d: key \"%s\" not found\n", line, k); exit(1); }
+static void no_key(const char *k, int line) { size_t n = strlen(k) + 20; char *m = room((long long)n, 1); snprintf(m, n, "key \"%s\" not found", k); stop(m, line); }
 static any map_get(map *m, const char *k, int line) { long long i = map_find(m, k); if (i < 0) no_key(k, line); return m->v[i]; }
 static void map_remove(map *m, const char *k, int line) {
     long long i = map_find(m, k); if (i < 0) no_key(k, line);
@@ -983,6 +1050,12 @@ static void enable_color(void) { void *h = GetStdHandle((unsigned long)-11); uns
 static void enable_color(void) {}
 #endif
 static long long h_round(double v) { return (long long)(v < 0 ? v - 0.5 : v + 0.5); }
+static arr_int *range_list(long long a, long long b, int line) {
+    if ((b >= a ? (double)b - a : (double)a - b) > 10000000) stop("range is too long", line);
+    arr_int *l = room(1, sizeof *l); l->d = NULL; l->len = l->cap = 0;
+    for (long long v = a; a <= b ? v <= b : v >= b; v += a <= b ? 1 : -1) arr_int_add(l, l->len, v, line);
+    return l;
+}
 static void split_into(arr_string *l, const char *text) {
     while (*text) {
         const char *end = strchr(text, ',');
@@ -1001,12 +1074,14 @@ static inline long long divide(long long a, long long b, int mod, int line) {
 }
 "#;
 
+fn kind_name(b: Base) -> String { match b { Base::Struct(i) => format!("s{i}"), b => show(one(b)) } }
+
 fn ctype(t: Ty) -> String {
     if t.dict || t.base == Base::Table { return "map *".into(); }
-    if let Base::Struct(i) = t.base { return format!("struct s{i}"); }
+    if let (Base::Struct(i), false) = (t.base, t.array) { return format!("struct s{i}"); }
     let n = match t.base { Base::Int => "long long", Base::Double => "double", Base::Float => "float", Base::Bool => "bool",
         Base::Str => "const char *", Base::Char => "char", Base::Any => "any", _ => "void" };
-    if t.array { format!("arr_{}{}", show(one(t.base)), if t.list { " *" } else { "" }) } else { n.into() }
+    if t.array { format!("arr_{}{}", kind_name(t.base), if t.list { " *" } else { "" }) } else { n.into() }
 }
 
 fn dot(t: Ty) -> &'static str { if t.list { "->" } else { "." } }
@@ -1054,6 +1129,12 @@ struct Gen {
     n: usize,
     ret: Option<Ty>,
     loops: Vec<Option<String>>,
+    tries: Vec<usize>,
+    tried: bool,
+    dates: bool,
+    times: bool,
+    maths: bool,
+    randoms: bool,
     defaults: HashMap<String, Vec<Expr>>,
     structs: Vec<(String, Vec<(String, Base)>)>,
     designs: Vec<(String, [String; 6])>,
@@ -1129,6 +1210,13 @@ impl Gen {
             },
             Kind::Split(_) => { self.error(e.pos, "$name$ only works inside a list<string>", "write  list<string> names = {$name$}"); bad }
             Kind::List(_) => { self.error(e.pos, "a list is only allowed when declaring an array", "write  int x[] = {1, 2}"); bad }
+            Kind::Field(target, country) if matches!(&target.kind, Kind::Var(v) if v == "date") && !self.scopes.iter().any(|s| s.contains_key("date")) => {
+                let country = Expr { pos: e.pos, kind: Kind::Str(country.clone()) };
+                self.library(".today", &[(**target).clone(), country], e.pos).unwrap_or(bad)
+            }
+            Kind::Field(target, field) if matches!(&target.kind, Kind::Var(v) if (v == "math" || v == "random") && !self.scopes.iter().any(|s| s.contains_key(v))) => {
+                self.library(&format!(".{field}"), &[(**target).clone()], e.pos).unwrap_or(bad)
+            }
             Kind::Field(..) => match self.place(e) { Some((c, t)) => self.temp(t, c), None => bad },
             Kind::Index(array, index) => {
                 let (a, at) = self.expr(array);
@@ -1201,6 +1289,27 @@ impl Gen {
                 }
             }
             Kind::Call(name, args) => {
+                if let Some(result) = self.library(name, args, e.pos) { return result; }
+                if let Some(method) = name.strip_prefix('.').filter(|m| self.funcs.keys().any(|k| k.ends_with(&format!("__{m}")))) {
+                    let found = match &args[0].kind {
+                        Kind::Var(_) | Kind::Field(..) | Kind::Index(..) => self.place(&args[0]),
+                        _ => Some(self.expr(&args[0])),
+                    };
+                    let Some((receiver, t)) = found else { return bad };
+                    let Base::Struct(i) = t.base else { self.error(e.pos, format!("{} has no method '{method}'", show(t)), "only structs have your methods"); return bad; };
+                    let full = format!("{}__{method}", self.structs[i].0);
+                    let Some((params, ret)) = self.funcs.get(&full).cloned() else { self.error(e.pos, format!("struct '{}' has no method '{method}'", self.structs[i].0), "check the name"); return bad; };
+                    let mut given = args[1..].to_vec();
+                    let defaults = self.defaults.get(&full).cloned().unwrap_or_default();
+                    let need = params.len() - 1;
+                    if given.len() < need && given.len() + defaults.len() >= need { given.extend_from_slice(&defaults[given.len() + defaults.len() - need..]); }
+                    if given.len() != need { self.error(e.pos, format!("'{method}' takes {need} value(s), but got {}", given.len()), "check the method's definition"); return bad; }
+                    let mut values = vec![format!("&{receiver}")];
+                    for (a, t) in given.iter().zip(params.iter().skip(1)) { values.push(self.value(a, *t)); }
+                    let call = format!("fn_{full}({})", values.join(", "));
+                    if ret.base == Base::Void { self.out += &format!("{call};\n"); return (String::new(), ret); }
+                    return self.temp(ret, call);
+                }
                 if let Some(i) = self.structs.iter().position(|x| &x.0 == name) {
                     let fields = self.structs[i].1.clone();
                     if fields.len() != args.len() {
@@ -1300,8 +1409,9 @@ impl Gen {
                         self.error(e.pos, format!("{name} needs a list or array"), format!("for example {name}(nums, 5)"));
                         return bad;
                     }
+                    if matches!(t.base, Base::Struct(_)) { self.error(e.pos, "you cannot search a list of structs like this", "use a for loop and compare a field"); return bad; }
                     let v = self.value(&args[1], one(t.base));
-                    let call = format!("arr_{}_find({}{a}, {v})", show(one(t.base)), if t.list { "*" } else { "" });
+                    let call = format!("arr_{}_find({}{a}, {v})", kind_name(t.base), if t.list { "*" } else { "" });
                     return if name == "find" { self.temp(one(Base::Int), call) } else { self.temp(one(Base::Bool), format!("{call} >= 0")) };
                 }
                 if !self.funcs.contains_key(name) {
@@ -1338,9 +1448,15 @@ impl Gen {
     fn place(&mut self, e: &Expr) -> Option<(String, Ty)> {
         match &e.kind {
             Kind::Var(n) => self.lookup(n, e.pos).map(|v| (v.0, v.1)),
+            Kind::Index(list, index) => {
+                let (a, t) = self.place(list)?;
+                if !t.array { return Some(self.expr(e)); }
+                let i = self.value(index, one(Base::Int));
+                Some((format!("{a}{0}d[at({i}, {a}{0}len, {1})]", dot(t), e.pos.line), one(t.base)))
+            }
             Kind::Field(target, field) => {
                 let (c, t) = match &target.kind {
-                    Kind::Var(_) | Kind::Field(..) => self.place(target)?,
+                    Kind::Var(_) | Kind::Field(..) | Kind::Index(..) => self.place(target)?,
                     _ => self.expr(target),
                 };
                 let Base::Struct(i) = t.base else {
@@ -1393,6 +1509,105 @@ impl Gen {
         })
     }
 
+    // functions of the horndate and horntime libraries
+    fn library(&mut self, name: &str, args: &[Expr], pos: Pos) -> Option<(String, Ty)> {
+        let bad = Some(("0".to_string(), UNKNOWN));
+        let date = matches!(args.first(), Some(Expr { kind: Kind::Var(v), .. }) if v == "date") && !self.scopes.iter().any(|s| s.contains_key("date"));
+        if name.starts_with('.') && date {
+            if !self.dates { self.error(pos, "dates need the horndate library", "add  import horndate  at the top of the file"); return bad; }
+            let (function, wanted) = match name { ".today" => ("date_today", 1), ".time" => ("date_time", 1), ".day" => ("date_day", 1), ".format" => ("date_format", 2),
+                _ => { self.error(pos, "unknown date action", "use date.INDIA, date.today, date.time, date.day or date.format"); return bad; } };
+            if args.len() != wanted + 1 { self.error(pos, format!("this needs {wanted} value(s)"), "for example  date.format(\"INDIA\", \"DD/MM/YYYY hh:mm\")"); return bad; }
+            if let Kind::Str(c) = &args[1].kind {
+                let key = c.to_uppercase().replace(' ', "_");
+                if !DATE_RUNTIME.contains(&format!("{{\"{key}\",")) { self.error(args[1].pos, format!("unknown country '{c}'"), "for example INDIA, USA, UK, JAPAN or SOUTH_KOREA"); return bad; }
+            }
+            let values: Vec<String> = args[1..].iter().map(|a| self.value(a, one(Base::Str))).collect();
+            return Some(self.temp(one(Base::Str), format!("{function}({}, {})", values.join(", "), pos.line)));
+        }
+        let ints = Ty { base: Base::Int, array: true, list: true, dict: false };
+        if name == "..." {
+            let a = self.value(&args[0], one(Base::Int));
+            let b = self.value(&args[1], one(Base::Int));
+            return Some(self.temp(ints, format!("range_list({a}, {b}, {})", pos.line)));
+        }
+        let owner = match args.first() { Some(Expr { kind: Kind::Var(v), .. }) if !self.scopes.iter().any(|s| s.contains_key(v)) => v.as_str(), _ => "" };
+        if name.starts_with('.') && (owner == "random" || owner == "math") {
+            if (owner == "random" && !self.randoms) || (owner == "math" && !self.maths) {
+                self.error(pos, format!("'{owner}' needs the horn{owner} library"), format!("add  import horn{owner}  at the top of the file"));
+                return bad;
+            }
+            let what = &name[1..];
+            let given = &args[1..];
+            let count = given.len();
+            let line = pos.line;
+            if owner == "math" {
+                let wanted = match what { "pi" | "e" => 0, "sqrt" | "floor" | "ceil" | "abs" | "sin" | "cos" | "tan" | "log" | "log10" | "factorial" | "is_prime" | "sum" | "avg" | "max" | "min" => 1, "pow" | "round" | "gcd" | "lcm" => 2, _ => { self.error(pos, format!("hornmath has no '{what}'"), "see the guide for the list"); return bad; } };
+                if count != wanted { self.error(pos, format!("math.{what} takes {wanted} value(s)"), "check the brackets"); return bad; }
+                if what == "pi" { return Some(("3.141592653589793".into(), one(Base::Double))); }
+                if what == "e" { return Some(("2.718281828459045".into(), one(Base::Double))); }
+                if matches!(what, "sum" | "avg" | "max" | "min") {
+                    let (a, t) = self.expr(&given[0]);
+                    if !t.array || !matches!(t.base, Base::Int | Base::Double) { if t != UNKNOWN { self.error(pos, format!("math.{what} needs a list of numbers"), "for example  math.sum(marks)"); } return bad; }
+                    let k = show(one(t.base));
+                    let ret = if what == "avg" { Base::Double } else { t.base };
+                    let d = dot(t);
+                    return Some(self.temp(one(ret), format!("{what}_{k}({a}{d}d, {a}{d}len, {line})")));
+                }
+                let whole = matches!(what, "factorial" | "is_prime" | "gcd" | "lcm");
+                let v: Vec<String> = given.iter().enumerate().map(|(i, x)| self.value(x, one(if whole || (what == "round" && i == 1) { Base::Int } else { Base::Double }))).collect();
+                let joined = v.join(", ");
+                let (ret, code) = match what {
+                    "factorial" => (Base::Int, format!("factorial({joined}, {line})")),
+                    "is_prime" => (Base::Bool, format!("is_prime({joined})")),
+                    "gcd" => (Base::Int, format!("gcd({joined})")),
+                    "lcm" => (Base::Int, format!("lcm({joined})")),
+                    "round" => (Base::Double, format!("round_to({joined})")),
+                    "abs" => (Base::Double, format!("fabs({joined})")),
+                    "sin" | "cos" | "tan" => (Base::Double, format!("{what}(({joined}) * 3.141592653589793 / 180.0)")),
+                    other => (Base::Double, format!("{other}({joined})")),
+                };
+                return Some(self.temp(one(ret), code));
+            }
+            return Some(match (what, count) {
+                ("number", 2) => { let a = self.value(&given[0], one(Base::Int)); let b = self.value(&given[1], one(Base::Int)); self.temp(one(Base::Int), format!("h_random({a}, {b}, {line})")) }
+                ("chance", 1) => { let a = self.value(&given[0], one(Base::Int)); self.temp(one(Base::Bool), format!("h_random(1, 100, {line}) <= {a}")) }
+                ("decimal", 0) => self.temp(one(Base::Double), format!("h_random(0, 999999999, {line}) / 1000000000.0")),
+                _ => {
+                    // random.x picks from x; random.pick(x) and random.shuffle(x) do the same by name
+                    let list = if count == 0 { Expr { pos, kind: Kind::Var(what.into()) } } else { given[0].clone() };
+                    let (a, t) = self.expr(&list);
+                    if !t.array || count > 1 || (count == 1 && what != "pick" && what != "shuffle") {
+                        if t != UNKNOWN { self.error(pos, "random needs a list or range", "for example  int x = 1...20  then  random.x"); }
+                        return bad;
+                    }
+                    let d = dot(t);
+                    if what == "shuffle" && count == 1 {
+                        self.out += &format!("for (long long i = {a}{d}len - 1; i > 0; i--) {{\nlong long j = h_random(0, i, {line});\n{} x = {a}{d}d[i]; {a}{d}d[i] = {a}{d}d[j]; {a}{d}d[j] = x;\n}}\n", ctype(one(t.base)));
+                        return Some((String::new(), one(Base::Void)));
+                    }
+                    self.temp(one(t.base), format!("{a}{d}d[h_random(0, {a}{d}len - 1, {line})]"))
+                }
+            });
+        }
+        if (name != "time" && name != "sleep") || self.funcs.contains_key(name) { return None; }
+        if !self.times { self.error(pos, format!("'{name}' needs the horntime library"), "add  import horntime  at the top of the file"); return bad; }
+        let unit = match args.last() { Some(Expr { kind: Kind::Var(u), .. }) => u.as_str(), _ => "" };
+        let size = match unit { "ns" => 1e-9, "us" => 1e-6, "ms" => 1e-3, "s" => 1.0, "min" => 60.0, "hour" => 3600.0, "day" => 86400.0, _ => 0.0 };
+        if size == 0.0 || args.len() != if name == "time" { 1 } else { 2 } {
+            self.error(pos, format!("wrong form for '{name}'"), "write  time(ms)  or  sleep(2, s). Units: ns, us, ms, s, min, hour, day");
+            return bad;
+        }
+        if name == "sleep" {
+            let amount = self.expr(&args[0]);
+            if amount.1 != UNKNOWN && (amount.1.array || amount.1.dict || !numeric(amount.1.base)) { self.error(pos, "sleep needs a number", "for example  sleep(500, ms)"); }
+            self.out += &format!("pause_for((double){} * {size:e});\n", amount.0);
+            return Some((String::new(), one(Base::Void)));
+        }
+        let elapsed = format!("(seconds_now() - started) / {size:e}");
+        Some(if size < 1.0 { self.temp(one(Base::Int), format!("(long long)({elapsed})")) } else { self.temp(one(Base::Double), elapsed) })
+    }
+
     fn declare(&mut self, name: &str, v: Var) {
         if self.scopes.last().unwrap().contains_key(name) {
             self.error(v.pos, format!("'{name}' is already declared here"), "use another name, or assign with  =");
@@ -1416,7 +1631,11 @@ impl Gen {
         if d.mode == Mode::Const && (d.array || d.value.as_ref().is_some_and(|v| !Self::constant(v, self))) {
             self.error(d.pos, "a const needs a fixed single value", "use let or var instead");
         }
-        if d.list && matches!(&d.value, Some(Expr { kind: Kind::Call(..), .. })) {
+        if matches!(&d.value, Some(Expr { kind: Kind::Call(f, _), .. }) if f == "...") && !d.array && matches!(d.ty, None | Some(Base::Int)) {
+            let (v, t) = self.expr(d.value.as_ref().unwrap());
+            ty = t;
+            self.out += &format!("{} {c} = {v};\n", ctype(ty));
+        } else if d.list && matches!(&d.value, Some(Expr { kind: Kind::Call(..), .. })) {
             let v = self.value(d.value.as_ref().unwrap(), ty);
             self.out += &format!("{} {c} = {v};\n", ctype(ty));
         } else if d.array {
@@ -1457,7 +1676,7 @@ impl Gen {
             if values.is_empty() { values.push(empty.into()); }
             let slots = size.clamp(1, 100_000);
             if split {
-                self.out += &format!("arr_string s_{c} = {{room(0, sizeof(char *)), 0, 0}};\narr_string *{c} = &s_{c};\n");
+                self.out += &format!("arr_string *{c} = room(1, sizeof(arr_string));\n*{c} = (arr_string){{room(0, sizeof(char *)), 0, 0}};\n");
                 for (is_split, v) in &parts {
                     if *is_split { self.out += &format!("split_into({c}, {v});\n"); }
                     else { self.out += &format!("arr_string_add({c}, {c}->len, {v}, {});\n", d.pos.line); }
@@ -1466,8 +1685,8 @@ impl Gen {
                 let t = ctype(one(ty.base));
                 self.out += &format!("{t} d_{c}[{}];\n", values.len());
                 for (i, v) in values.iter().enumerate() { if (i as i64) < size { self.out += &format!("d_{c}[{i}] = {v};\n"); } }
-                let kind = format!("arr_{}", show(one(ty.base)));
-                self.out += &format!("{kind} s_{c} = {{room({size}, sizeof({t})), {size}, {size}}};\nif ({size}) memcpy(s_{c}.d, d_{c}, {size} * sizeof({t}));\n{kind} *{c} = &s_{c};\n");
+                let kind = format!("arr_{}", kind_name(ty.base));
+                self.out += &format!("{kind} *{c} = room(1, sizeof({kind}));\n*{c} = ({kind}){{room({size}, sizeof({t})), {size}, {size}}};\nif ({size}) memcpy({c}->d, d_{c}, {size} * sizeof({t}));\n");
             } else {
             self.out += &format!("{} d_{c}[{slots}] = {{{}}};\n", ctype(one(ty.base)), values.join(", "));
             // unfilled string slots become empty text
@@ -1499,8 +1718,46 @@ impl Gen {
         self.scopes.pop();
     }
 
+    // leave the try blocks that a break, continue or return jumps out of
+    fn leave(&mut self, count: usize) {
+        if count > 0 { self.out += &format!("h_depth -= {count};\n"); }
+    }
+
     fn stmt(&mut self, s: &Stmt) {
         match s {
+            Stmt::Match(value, arms, other) => {
+                let (v, t) = self.expr(value);
+                if t.array || t.dict || !matches!(t.base, Base::Int | Base::Str | Base::Char | Base::Bool) {
+                    if t != UNKNOWN { self.error(value.pos, format!("cannot match on {}", show(t)), "match an int, string, char or bool"); }
+                    return;
+                }
+                for (values, body) in arms {
+                    let tests: Vec<String> = values.iter().map(|x| {
+                        let c = self.value(x, t);
+                        if t.base == Base::Str { format!("strcmp({v}, {c}) == 0") } else { format!("{v} == {c}") }
+                    }).collect();
+                    self.out += &format!("if ({}) {{\n", tests.join(" || "));
+                    self.block(body);
+                    self.out += "} else {\n";
+                }
+                self.block(other);
+                self.out += &"}\n".repeat(arms.len());
+            }
+            Stmt::Try(body, name, handler, pos) => {
+                self.tried = true;
+                self.out += &format!("h_enter({});\nif (setjmp(h_jump[h_depth - 1]) == 0) {{\n", pos.line);
+                self.tries.push(self.loops.len());
+                self.block(body);
+                self.tries.pop();
+                self.out += "h_depth--;\n} else {\n";
+                let c = format!("v{}_{name}", self.fresh());
+                self.out += &format!("const char *{c} = h_error;\n");
+                self.scopes.push(HashMap::new());
+                self.declare(name, Var { c, ty: one(Base::Str), mode: Mode::Let, pos: *pos });
+                self.block(handler);
+                self.scopes.pop();
+                self.out += "}\n";
+            }
             Stmt::Decl(d) => self.decl(d, false),
             Stmt::Method(target, action, index, value, pos) => {
                 let Kind::Var(name) = &target.kind else { return };
@@ -1517,9 +1774,10 @@ impl Gen {
                     return;
                 }
                 if mode == Mode::Let || mode == Mode::Const { self.error(*pos, format!("'{name}' cannot be changed"), "declare it as list<type>"); }
+                if action == "sort" && matches!(t.base, Base::Struct(_)) { self.error(*pos, "a list of structs cannot be sorted", "sort a list of one field instead"); }
                 let i = self.value(index, one(Base::Int));
                 let v = match value { Some(v) => format!(", {}", self.value(v, one(t.base))), None => String::new() };
-                self.out += &format!("arr_{}_{action}({c}, {i}{v}, {});\n", show(one(t.base)), pos.line);
+                self.out += &format!("arr_{}_{action}({c}, {i}{v}, {});\n", kind_name(t.base), pos.line);
             }
             Stmt::Assign(target, value) => {
                 let mut root = target;
@@ -1648,7 +1906,7 @@ impl Gen {
                 self.scopes.pop();
                 self.out += "}\n";
             }
-            Stmt::Jump(stop, pos) => match self.loops.last() {
+            Stmt::Jump(stop, pos) => match { let n = self.tries.iter().filter(|t| **t >= self.loops.len()).count(); if !self.loops.is_empty() { self.leave(n); } self.loops.last() } {
                 None => self.error(*pos, "break and continue only work inside a loop", "remove it"),
                 Some(label) => self.out += &match (stop, label) {
                     (true, _) => "break;\n".into(),
@@ -1657,8 +1915,8 @@ impl Gen {
                 },
             },
             Stmt::Return(e, pos) => match (self.ret.unwrap(), e) {
-                (t, None) if t.base == Base::Void => self.out += "return;\n",
-                (t, Some(e)) if t.base != Base::Void => { let v = self.value(e, t); self.out += &format!("return {v};\n"); }
+                (t, None) if t.base == Base::Void => { self.leave(self.tries.len()); self.out += "return;\n" },
+                (t, Some(e)) if t.base != Base::Void => { let v = self.value(e, t); self.leave(self.tries.len()); self.out += &format!("return {v};\n"); }
                 (t, _) => self.error(*pos, format!("this function must return {}", show(t)), "add '-> type' to the function, or fix the return"),
             },
             Stmt::Print(e, newline, more) => {
@@ -1669,7 +1927,7 @@ impl Gen {
                     if *newline { self.out += "putchar('\\n');\n"; }
                     return;
                 }
-                if let Base::Struct(i) = t.base {
+                if let (Base::Struct(i), false) = (t.base, t.array) {
                     self.out += &format!("print_s{i}({v});\n");
                     for x in more { self.out += "putchar(' ');\n"; self.stmt(&Stmt::Print(x.clone(), false, vec![])); }
                     if *newline { self.out += "putchar('\\n');\n"; }
@@ -1698,6 +1956,7 @@ impl Gen {
                     Base::Str => format!("printf(\"{}\", {v});\n", if quoted { "\\\"%s\\\"" } else { "%s" }),
                     Base::Char => format!("printf(\"{}\", {v});\n", if quoted { "'%c'" } else { "%c" }),
                     Base::Any => format!("print_any({v}, {quoted});\n"),
+                    Base::Struct(i) => format!("print_s{i}({v});\n"),
                     _ => String::new(),
                 };
                 if t.array {
@@ -1726,6 +1985,7 @@ impl Gen {
             Stmt::Dict(name, declared, rows, pos) => {
                 let c = format!("v{}_{name}", self.fresh());
                 let mut base = *declared;
+                if matches!(base, Some(Base::Struct(_))) { self.error(*pos, "a dict cannot hold structs yet", "use a list of structs"); return; }
                 self.out += &format!("map *{c} = map_new();\n");
                 for (key, value) in rows {
                     let k = self.value(key, one(Base::Str));
@@ -1751,6 +2011,9 @@ impl Gen {
 
     fn program(&mut self, consts: &[Decl], funcs: &[Func]) {
         self.out = RUNTIME.into();
+        if self.dates { self.out += DATE_RUNTIME; }
+        if self.times { self.out += TIME_RUNTIME; }
+        if self.maths { self.out += MATH_RUNTIME; }
         for f in funcs {
             self.defaults.insert(f.name.clone(), f.params.iter().filter_map(|p| p.3.clone()).collect());
             let params = f.params.iter().map(|p| p.1).collect();
@@ -1774,6 +2037,7 @@ impl Gen {
                 print += &match b { Base::Struct(j) => format!("print_s{j}(x.f_{f});\n"), b => format!("print_any(any_{}(x.f_{f}), false);\n", show(one(*b))) };
             }
             self.out += &format!("struct s{i} {{\n{body}}};\n{print}putchar('}}');\n}}\n");
+            self.out += &format!("ARRAY(arr_s{i}, struct s{i})\nstatic int cmp_s{i}(const void *a, const void *b) {{ return 0; }}\nLIST(arr_s{i}, struct s{i}, cmp_s{i}, NEVER)\n");
         }
         // global constants: declare first, fill in at start-up
         self.scopes = vec![HashMap::new()];
@@ -1786,34 +2050,630 @@ impl Gen {
         let setup = std::mem::replace(&mut self.out, before);
         self.out += &declarations;
         let header = |f: &Func| {
-            let p: Vec<String> = f.params.iter().map(|(n, t, _, _)| format!("{} p_{n}", ctype(*t))).collect();
+            let p: Vec<String> = f.params.iter().map(|(n, t, _, _)| format!("{}{} p_{n}", ctype(*t), if n == "self" { " *" } else { "" })).collect();
             format!("static {} fn_{}({})", ctype(f.ret), f.name, if p.is_empty() { "void".into() } else { p.join(", ") })
         };
         for f in funcs { self.out += &format!("{};\n", header(f)); }
         for f in funcs {
             fn breaks(s: &[Stmt]) -> bool {
-                s.iter().any(|s| match s { Stmt::Jump(true, _) => true, Stmt::If(_, a, b) => breaks(a) || breaks(b), _ => false })
+                s.iter().any(|s| match s { Stmt::Jump(true, _) => true, Stmt::If(_, a, b) => breaks(a) || breaks(b),
+                    Stmt::Try(a, _, b, _) => breaks(a) || breaks(b), Stmt::Match(_, arms, o) => breaks(o) || arms.iter().any(|x| breaks(&x.1)), _ => false })
             }
             fn returns(s: &[Stmt]) -> bool {
-                s.iter().any(|s| match s { Stmt::Return(..) => true, Stmt::If(_, a, b) => returns(a) && returns(b), Stmt::Loop(b) => !breaks(b), _ => false })
+                s.iter().any(|s| match s { Stmt::Return(..) => true, Stmt::If(_, a, b) => returns(a) && returns(b), Stmt::Loop(b) => !breaks(b),
+                    Stmt::Try(a, _, b, _) => returns(a) && returns(b), Stmt::Match(_, arms, o) => returns(o) && arms.iter().all(|x| returns(&x.1)), _ => false })
             }
             if f.ret.base != Base::Void && !returns(&f.body) {
                 self.error(f.pos, format!("'{}' does not return a value on every path", f.name), "add a return at the end");
             }
+            let start = self.out.len();
+            self.tried = false;
             self.out += &format!("{} {{\n", header(f));
             self.ret = Some(f.ret);
             self.scopes.push(HashMap::new());
             for (n, t, pos, default) in &f.params {
                 if let Some(d) = default { self.value(d, *t); }
-                self.declare(n, Var { c: format!("p_{n}"), ty: *t, mode: Mode::Typed, pos: *pos });
+                let c = if n == "self" { "(*p_self)".to_string() } else { format!("p_{n}") };
+                self.declare(n, Var { c, ty: *t, mode: Mode::Typed, pos: *pos });
             }
             self.block(&f.body);
             self.scopes.pop();
             self.out += "}\n";
+            // functions with try are not optimized, so variables keep their values after an error
+            if self.tried { self.out.insert_str(start, "TRY_SAFE "); }
         }
-        self.out += &format!("int main(void) {{\nenable_color();\n{setup}fn_main();\nreturn 0;\n}}\n");
+        let clock = if self.times { "started = seconds_now();\n" } else { "" };
+        self.out += &format!("int main(void) {{\nenable_color();\n{clock}{setup}fn_main();\nreturn 0;\n}}\n");
     }
 }
+
+const DATE_RUNTIME: &str = r##"typedef struct { const char *name; int style, std, dst, sm, sw, sd, st, em, ew, ed, et; } country;
+static const country COUNTRIES[] = {
+{"ANDORRA",0,60,120,3,5,0,120,10,5,0,180},
+{"AD",0,60,120,3,5,0,120,10,5,0,180},
+{"UNITED_ARAB_EMIRATES",0,240,240,0,0,0,0,0,0,0,0},
+{"UAE",0,240,240,0,0,0,0,0,0,0,0},
+{"AE",0,240,240,0,0,0,0,0,0,0,0},
+{"AFGHANISTAN",0,270,270,0,0,0,0,0,0,0,0},
+{"AF",0,270,270,0,0,0,0,0,0,0,0},
+{"ANTIGUA_AND_BARBUDA",0,-240,-240,0,0,0,0,0,0,0,0},
+{"AG",0,-240,-240,0,0,0,0,0,0,0,0},
+{"ANGUILLA",0,-240,-240,0,0,0,0,0,0,0,0},
+{"AI",0,-240,-240,0,0,0,0,0,0,0,0},
+{"ALBANIA",0,60,120,3,5,0,120,10,5,0,180},
+{"AL",0,60,120,3,5,0,120,10,5,0,180},
+{"ARMENIA",0,240,240,0,0,0,0,0,0,0,0},
+{"AM",0,240,240,0,0,0,0,0,0,0,0},
+{"ANGOLA",0,60,60,0,0,0,0,0,0,0,0},
+{"AO",0,60,60,0,0,0,0,0,0,0,0},
+{"ARGENTINA",0,-180,-180,0,0,0,0,0,0,0,0},
+{"AR",0,-180,-180,0,0,0,0,0,0,0,0},
+{"SAMOA_AMERICAN",0,-660,-660,0,0,0,0,0,0,0,0},
+{"AS",0,-660,-660,0,0,0,0,0,0,0,0},
+{"AUSTRIA",0,60,120,3,5,0,120,10,5,0,180},
+{"AT",0,60,120,3,5,0,120,10,5,0,180},
+{"AUSTRALIA",0,600,660,10,1,0,120,4,1,0,180},
+{"AU",0,600,660,10,1,0,120,4,1,0,180},
+{"ARUBA",0,-240,-240,0,0,0,0,0,0,0,0},
+{"AW",0,-240,-240,0,0,0,0,0,0,0,0},
+{"LAND_ISLANDS",0,120,180,3,5,0,180,10,5,0,240},
+{"AX",0,120,180,3,5,0,180,10,5,0,240},
+{"AZERBAIJAN",0,240,240,0,0,0,0,0,0,0,0},
+{"AZ",0,240,240,0,0,0,0,0,0,0,0},
+{"BOSNIA_AND_HERZEGOVINA",0,60,120,3,5,0,120,10,5,0,180},
+{"BA",0,60,120,3,5,0,120,10,5,0,180},
+{"BARBADOS",0,-240,-240,0,0,0,0,0,0,0,0},
+{"BB",0,-240,-240,0,0,0,0,0,0,0,0},
+{"BANGLADESH",0,360,360,0,0,0,0,0,0,0,0},
+{"BD",0,360,360,0,0,0,0,0,0,0,0},
+{"BELGIUM",0,60,120,3,5,0,120,10,5,0,180},
+{"BE",0,60,120,3,5,0,120,10,5,0,180},
+{"BURKINA_FASO",0,0,0,0,0,0,0,0,0,0,0},
+{"BF",0,0,0,0,0,0,0,0,0,0,0},
+{"BULGARIA",0,120,180,3,5,0,180,10,5,0,240},
+{"BG",0,120,180,3,5,0,180,10,5,0,240},
+{"BAHRAIN",0,180,180,0,0,0,0,0,0,0,0},
+{"BH",0,180,180,0,0,0,0,0,0,0,0},
+{"BURUNDI",0,120,120,0,0,0,0,0,0,0,0},
+{"BI",0,120,120,0,0,0,0,0,0,0,0},
+{"BENIN",0,60,60,0,0,0,0,0,0,0,0},
+{"BJ",0,60,60,0,0,0,0,0,0,0,0},
+{"ST_BARTHELEMY",0,-240,-240,0,0,0,0,0,0,0,0},
+{"BL",0,-240,-240,0,0,0,0,0,0,0,0},
+{"BERMUDA",0,-240,-180,3,2,0,120,11,1,0,120},
+{"BM",0,-240,-180,3,2,0,120,11,1,0,120},
+{"BRUNEI",0,480,480,0,0,0,0,0,0,0,0},
+{"BN",0,480,480,0,0,0,0,0,0,0,0},
+{"BOLIVIA",0,-240,-240,0,0,0,0,0,0,0,0},
+{"BO",0,-240,-240,0,0,0,0,0,0,0,0},
+{"CARIBBEAN_NL",0,-240,-240,0,0,0,0,0,0,0,0},
+{"BQ",0,-240,-240,0,0,0,0,0,0,0,0},
+{"BRAZIL",0,-180,-180,0,0,0,0,0,0,0,0},
+{"BR",0,-180,-180,0,0,0,0,0,0,0,0},
+{"BAHAMAS",0,-300,-240,3,2,0,120,11,1,0,120},
+{"BS",0,-300,-240,3,2,0,120,11,1,0,120},
+{"BHUTAN",0,360,360,0,0,0,0,0,0,0,0},
+{"BT",0,360,360,0,0,0,0,0,0,0,0},
+{"BOTSWANA",0,120,120,0,0,0,0,0,0,0,0},
+{"BW",0,120,120,0,0,0,0,0,0,0,0},
+{"BELARUS",0,180,180,0,0,0,0,0,0,0,0},
+{"BY",0,180,180,0,0,0,0,0,0,0,0},
+{"BELIZE",0,-360,-360,0,0,0,0,0,0,0,0},
+{"BZ",0,-360,-360,0,0,0,0,0,0,0,0},
+{"CANADA",2,-300,-240,3,2,0,120,11,1,0,120},
+{"CA",2,-300,-240,3,2,0,120,11,1,0,120},
+{"COCOS_KEELING_ISLANDS",0,390,390,0,0,0,0,0,0,0,0},
+{"CC",0,390,390,0,0,0,0,0,0,0,0},
+{"CONGO_DEM_REP",0,60,60,0,0,0,0,0,0,0,0},
+{"DR_CONGO",0,60,60,0,0,0,0,0,0,0,0},
+{"CD",0,60,60,0,0,0,0,0,0,0,0},
+{"CENTRAL_AFRICAN_REP",0,60,60,0,0,0,0,0,0,0,0},
+{"CF",0,60,60,0,0,0,0,0,0,0,0},
+{"CONGO_REP",0,60,60,0,0,0,0,0,0,0,0},
+{"CONGO",0,60,60,0,0,0,0,0,0,0,0},
+{"CG",0,60,60,0,0,0,0,0,0,0,0},
+{"SWITZERLAND",0,60,120,3,5,0,120,10,5,0,180},
+{"CH",0,60,120,3,5,0,120,10,5,0,180},
+{"C_TE_D_IVOIRE",0,0,0,0,0,0,0,0,0,0,0},
+{"CI",0,0,0,0,0,0,0,0,0,0,0},
+{"COOK_ISLANDS",0,-600,-600,0,0,0,0,0,0,0,0},
+{"CK",0,-600,-600,0,0,0,0,0,0,0,0},
+{"CHILE",0,-240,-180,9,1,6,1440,4,1,6,1440},
+{"CL",0,-240,-180,9,1,6,1440,4,1,6,1440},
+{"CAMEROON",0,60,60,0,0,0,0,0,0,0,0},
+{"CM",0,60,60,0,0,0,0,0,0,0,0},
+{"CHINA",2,480,480,0,0,0,0,0,0,0,0},
+{"CN",2,480,480,0,0,0,0,0,0,0,0},
+{"COLOMBIA",0,-300,-300,0,0,0,0,0,0,0,0},
+{"CO",0,-300,-300,0,0,0,0,0,0,0,0},
+{"COSTA_RICA",0,-360,-360,0,0,0,0,0,0,0,0},
+{"CR",0,-360,-360,0,0,0,0,0,0,0,0},
+{"CUBA",0,-300,-240,3,2,0,0,11,1,0,60},
+{"CU",0,-300,-240,3,2,0,0,11,1,0,60},
+{"CAPE_VERDE",0,-60,-60,0,0,0,0,0,0,0,0},
+{"CV",0,-60,-60,0,0,0,0,0,0,0,0},
+{"CURA_AO",0,-240,-240,0,0,0,0,0,0,0,0},
+{"CW",0,-240,-240,0,0,0,0,0,0,0,0},
+{"CHRISTMAS_ISLAND",0,420,420,0,0,0,0,0,0,0,0},
+{"CX",0,420,420,0,0,0,0,0,0,0,0},
+{"CYPRUS",0,120,180,3,5,0,180,10,5,0,240},
+{"CY",0,120,180,3,5,0,180,10,5,0,240},
+{"CZECH_REPUBLIC",0,60,120,3,5,0,120,10,5,0,180},
+{"CZECHIA",0,60,120,3,5,0,120,10,5,0,180},
+{"CZ",0,60,120,3,5,0,120,10,5,0,180},
+{"GERMANY",0,60,120,3,5,0,120,10,5,0,180},
+{"DE",0,60,120,3,5,0,120,10,5,0,180},
+{"DJIBOUTI",0,180,180,0,0,0,0,0,0,0,0},
+{"DJ",0,180,180,0,0,0,0,0,0,0,0},
+{"DENMARK",0,60,120,3,5,0,120,10,5,0,180},
+{"DK",0,60,120,3,5,0,120,10,5,0,180},
+{"DOMINICA",0,-240,-240,0,0,0,0,0,0,0,0},
+{"DM",0,-240,-240,0,0,0,0,0,0,0,0},
+{"DOMINICAN_REPUBLIC",0,-240,-240,0,0,0,0,0,0,0,0},
+{"DO",0,-240,-240,0,0,0,0,0,0,0,0},
+{"ALGERIA",0,60,60,0,0,0,0,0,0,0,0},
+{"DZ",0,60,60,0,0,0,0,0,0,0,0},
+{"ECUADOR",0,-300,-300,0,0,0,0,0,0,0,0},
+{"EC",0,-300,-300,0,0,0,0,0,0,0,0},
+{"ESTONIA",0,120,180,3,5,0,180,10,5,0,240},
+{"EE",0,120,180,3,5,0,180,10,5,0,240},
+{"EGYPT",0,120,180,4,5,5,0,10,5,4,1440},
+{"EG",0,120,180,4,5,5,0,10,5,4,1440},
+{"WESTERN_SAHARA",0,0,0,0,0,0,0,0,0,0,0},
+{"EH",0,0,0,0,0,0,0,0,0,0,0},
+{"ERITREA",0,180,180,0,0,0,0,0,0,0,0},
+{"ER",0,180,180,0,0,0,0,0,0,0,0},
+{"SPAIN",0,60,120,3,5,0,120,10,5,0,180},
+{"ES",0,60,120,3,5,0,120,10,5,0,180},
+{"ETHIOPIA",0,180,180,0,0,0,0,0,0,0,0},
+{"ET",0,180,180,0,0,0,0,0,0,0,0},
+{"FINLAND",0,120,180,3,5,0,180,10,5,0,240},
+{"FI",0,120,180,3,5,0,180,10,5,0,240},
+{"FIJI",0,720,720,0,0,0,0,0,0,0,0},
+{"FJ",0,720,720,0,0,0,0,0,0,0,0},
+{"FALKLAND_ISLANDS",0,-180,-180,0,0,0,0,0,0,0,0},
+{"FK",0,-180,-180,0,0,0,0,0,0,0,0},
+{"MICRONESIA",1,660,660,0,0,0,0,0,0,0,0},
+{"FM",1,660,660,0,0,0,0,0,0,0,0},
+{"FAROE_ISLANDS",0,0,60,3,5,0,60,10,5,0,120},
+{"FO",0,0,60,3,5,0,60,10,5,0,120},
+{"FRANCE",0,60,120,3,5,0,120,10,5,0,180},
+{"FR",0,60,120,3,5,0,120,10,5,0,180},
+{"GABON",0,60,60,0,0,0,0,0,0,0,0},
+{"GA",0,60,60,0,0,0,0,0,0,0,0},
+{"BRITAIN_UK",0,0,60,3,5,0,60,10,5,0,120},
+{"UK",0,0,60,3,5,0,60,10,5,0,120},
+{"GB",0,0,60,3,5,0,60,10,5,0,120},
+{"GRENADA",0,-240,-240,0,0,0,0,0,0,0,0},
+{"GD",0,-240,-240,0,0,0,0,0,0,0,0},
+{"GEORGIA",0,240,240,0,0,0,0,0,0,0,0},
+{"GE",0,240,240,0,0,0,0,0,0,0,0},
+{"FRENCH_GUIANA",0,-180,-180,0,0,0,0,0,0,0,0},
+{"GF",0,-180,-180,0,0,0,0,0,0,0,0},
+{"GUERNSEY",0,0,60,3,5,0,60,10,5,0,120},
+{"GG",0,0,60,3,5,0,60,10,5,0,120},
+{"GHANA",0,0,0,0,0,0,0,0,0,0,0},
+{"GH",0,0,0,0,0,0,0,0,0,0,0},
+{"GIBRALTAR",0,60,120,3,5,0,120,10,5,0,180},
+{"GI",0,60,120,3,5,0,120,10,5,0,180},
+{"GREENLAND",0,-120,-60,3,5,0,-60,10,5,0,0},
+{"GL",0,-120,-60,3,5,0,-60,10,5,0,0},
+{"GAMBIA",0,0,0,0,0,0,0,0,0,0,0},
+{"GM",0,0,0,0,0,0,0,0,0,0,0},
+{"GUINEA",0,0,0,0,0,0,0,0,0,0,0},
+{"GN",0,0,0,0,0,0,0,0,0,0,0},
+{"GUADELOUPE",0,-240,-240,0,0,0,0,0,0,0,0},
+{"GP",0,-240,-240,0,0,0,0,0,0,0,0},
+{"EQUATORIAL_GUINEA",0,60,60,0,0,0,0,0,0,0,0},
+{"GQ",0,60,60,0,0,0,0,0,0,0,0},
+{"GREECE",0,120,180,3,5,0,180,10,5,0,240},
+{"GR",0,120,180,3,5,0,180,10,5,0,240},
+{"SOUTH_GEORGIA_AND_THE_SOUTH_SANDWICH_ISLANDS",0,-120,-120,0,0,0,0,0,0,0,0},
+{"GS",0,-120,-120,0,0,0,0,0,0,0,0},
+{"GUATEMALA",0,-360,-360,0,0,0,0,0,0,0,0},
+{"GT",0,-360,-360,0,0,0,0,0,0,0,0},
+{"GUAM",0,600,600,0,0,0,0,0,0,0,0},
+{"GU",0,600,600,0,0,0,0,0,0,0,0},
+{"GUINEA_BISSAU",0,0,0,0,0,0,0,0,0,0,0},
+{"GW",0,0,0,0,0,0,0,0,0,0,0},
+{"GUYANA",0,-240,-240,0,0,0,0,0,0,0,0},
+{"GY",0,-240,-240,0,0,0,0,0,0,0,0},
+{"HONG_KONG",0,480,480,0,0,0,0,0,0,0,0},
+{"HK",0,480,480,0,0,0,0,0,0,0,0},
+{"HONDURAS",0,-360,-360,0,0,0,0,0,0,0,0},
+{"HN",0,-360,-360,0,0,0,0,0,0,0,0},
+{"CROATIA",0,60,120,3,5,0,120,10,5,0,180},
+{"HR",0,60,120,3,5,0,120,10,5,0,180},
+{"HAITI",0,-300,-240,3,2,0,120,11,1,0,120},
+{"HT",0,-300,-240,3,2,0,120,11,1,0,120},
+{"HUNGARY",2,60,120,3,5,0,120,10,5,0,180},
+{"HU",2,60,120,3,5,0,120,10,5,0,180},
+{"INDONESIA",0,420,420,0,0,0,0,0,0,0,0},
+{"ID",0,420,420,0,0,0,0,0,0,0,0},
+{"IRELAND",0,0,60,3,5,0,60,10,5,0,120},
+{"IE",0,0,60,3,5,0,60,10,5,0,120},
+{"ISRAEL",0,120,180,3,4,4,1560,10,5,0,120},
+{"IL",0,120,180,3,4,4,1560,10,5,0,120},
+{"ISLE_OF_MAN",0,0,60,3,5,0,60,10,5,0,120},
+{"IM",0,0,60,3,5,0,60,10,5,0,120},
+{"INDIA",0,330,330,0,0,0,0,0,0,0,0},
+{"IN",0,330,330,0,0,0,0,0,0,0,0},
+{"BRITISH_INDIAN_OCEAN_TERRITORY",0,360,360,0,0,0,0,0,0,0,0},
+{"IO",0,360,360,0,0,0,0,0,0,0,0},
+{"IRAQ",0,180,180,0,0,0,0,0,0,0,0},
+{"IQ",0,180,180,0,0,0,0,0,0,0,0},
+{"IRAN",2,210,210,0,0,0,0,0,0,0,0},
+{"IR",2,210,210,0,0,0,0,0,0,0,0},
+{"ICELAND",0,0,0,0,0,0,0,0,0,0,0},
+{"IS",0,0,0,0,0,0,0,0,0,0,0},
+{"ITALY",0,60,120,3,5,0,120,10,5,0,180},
+{"IT",0,60,120,3,5,0,120,10,5,0,180},
+{"JERSEY",0,0,60,3,5,0,60,10,5,0,120},
+{"JE",0,0,60,3,5,0,60,10,5,0,120},
+{"JAMAICA",0,-300,-300,0,0,0,0,0,0,0,0},
+{"JM",0,-300,-300,0,0,0,0,0,0,0,0},
+{"JORDAN",0,180,180,0,0,0,0,0,0,0,0},
+{"JO",0,180,180,0,0,0,0,0,0,0,0},
+{"JAPAN",2,540,540,0,0,0,0,0,0,0,0},
+{"JP",2,540,540,0,0,0,0,0,0,0,0},
+{"KENYA",0,180,180,0,0,0,0,0,0,0,0},
+{"KE",0,180,180,0,0,0,0,0,0,0,0},
+{"KYRGYZSTAN",0,360,360,0,0,0,0,0,0,0,0},
+{"KG",0,360,360,0,0,0,0,0,0,0,0},
+{"CAMBODIA",0,420,420,0,0,0,0,0,0,0,0},
+{"KH",0,420,420,0,0,0,0,0,0,0,0},
+{"KIRIBATI",0,720,720,0,0,0,0,0,0,0,0},
+{"KI",0,720,720,0,0,0,0,0,0,0,0},
+{"COMOROS",0,180,180,0,0,0,0,0,0,0,0},
+{"KM",0,180,180,0,0,0,0,0,0,0,0},
+{"ST_KITTS_AND_NEVIS",0,-240,-240,0,0,0,0,0,0,0,0},
+{"KN",0,-240,-240,0,0,0,0,0,0,0,0},
+{"KOREA_NORTH",2,540,540,0,0,0,0,0,0,0,0},
+{"NORTH_KOREA",2,540,540,0,0,0,0,0,0,0,0},
+{"KP",2,540,540,0,0,0,0,0,0,0,0},
+{"KOREA_SOUTH",2,540,540,0,0,0,0,0,0,0,0},
+{"SOUTH_KOREA",2,540,540,0,0,0,0,0,0,0,0},
+{"KR",2,540,540,0,0,0,0,0,0,0,0},
+{"KUWAIT",0,180,180,0,0,0,0,0,0,0,0},
+{"KW",0,180,180,0,0,0,0,0,0,0,0},
+{"CAYMAN_ISLANDS",0,-300,-300,0,0,0,0,0,0,0,0},
+{"KY",0,-300,-300,0,0,0,0,0,0,0,0},
+{"KAZAKHSTAN",0,300,300,0,0,0,0,0,0,0,0},
+{"KZ",0,300,300,0,0,0,0,0,0,0,0},
+{"LAOS",0,420,420,0,0,0,0,0,0,0,0},
+{"LA",0,420,420,0,0,0,0,0,0,0,0},
+{"LEBANON",0,120,180,3,5,0,0,10,5,0,0},
+{"LB",0,120,180,3,5,0,0,10,5,0,0},
+{"ST_LUCIA",0,-240,-240,0,0,0,0,0,0,0,0},
+{"LC",0,-240,-240,0,0,0,0,0,0,0,0},
+{"LIECHTENSTEIN",0,60,120,3,5,0,120,10,5,0,180},
+{"LI",0,60,120,3,5,0,120,10,5,0,180},
+{"SRI_LANKA",0,330,330,0,0,0,0,0,0,0,0},
+{"LK",0,330,330,0,0,0,0,0,0,0,0},
+{"LIBERIA",0,0,0,0,0,0,0,0,0,0,0},
+{"LR",0,0,0,0,0,0,0,0,0,0,0},
+{"LESOTHO",0,120,120,0,0,0,0,0,0,0,0},
+{"LS",0,120,120,0,0,0,0,0,0,0,0},
+{"LITHUANIA",2,120,180,3,5,0,180,10,5,0,240},
+{"LT",2,120,180,3,5,0,180,10,5,0,240},
+{"LUXEMBOURG",0,60,120,3,5,0,120,10,5,0,180},
+{"LU",0,60,120,3,5,0,120,10,5,0,180},
+{"LATVIA",0,120,180,3,5,0,180,10,5,0,240},
+{"LV",0,120,180,3,5,0,180,10,5,0,240},
+{"LIBYA",0,120,120,0,0,0,0,0,0,0,0},
+{"LY",0,120,120,0,0,0,0,0,0,0,0},
+{"MOROCCO",0,0,0,0,0,0,0,0,0,0,0},
+{"MA",0,0,0,0,0,0,0,0,0,0,0},
+{"MONACO",0,60,120,3,5,0,120,10,5,0,180},
+{"MC",0,60,120,3,5,0,120,10,5,0,180},
+{"MOLDOVA",0,120,180,3,5,0,180,10,5,0,240},
+{"MD",0,120,180,3,5,0,180,10,5,0,240},
+{"MONTENEGRO",0,60,120,3,5,0,120,10,5,0,180},
+{"ME",0,60,120,3,5,0,120,10,5,0,180},
+{"ST_MARTIN_FRENCH",0,-240,-240,0,0,0,0,0,0,0,0},
+{"MF",0,-240,-240,0,0,0,0,0,0,0,0},
+{"MADAGASCAR",0,180,180,0,0,0,0,0,0,0,0},
+{"MG",0,180,180,0,0,0,0,0,0,0,0},
+{"MARSHALL_ISLANDS",1,720,720,0,0,0,0,0,0,0,0},
+{"MH",1,720,720,0,0,0,0,0,0,0,0},
+{"NORTH_MACEDONIA",0,60,120,3,5,0,120,10,5,0,180},
+{"MK",0,60,120,3,5,0,120,10,5,0,180},
+{"MALI",0,0,0,0,0,0,0,0,0,0,0},
+{"ML",0,0,0,0,0,0,0,0,0,0,0},
+{"MYANMAR_BURMA",0,390,390,0,0,0,0,0,0,0,0},
+{"MYANMAR",0,390,390,0,0,0,0,0,0,0,0},
+{"MM",0,390,390,0,0,0,0,0,0,0,0},
+{"MONGOLIA",2,480,480,0,0,0,0,0,0,0,0},
+{"MN",2,480,480,0,0,0,0,0,0,0,0},
+{"MACAU",0,480,480,0,0,0,0,0,0,0,0},
+{"MO",0,480,480,0,0,0,0,0,0,0,0},
+{"NORTHERN_MARIANA_ISLANDS",0,600,600,0,0,0,0,0,0,0,0},
+{"MP",0,600,600,0,0,0,0,0,0,0,0},
+{"MARTINIQUE",0,-240,-240,0,0,0,0,0,0,0,0},
+{"MQ",0,-240,-240,0,0,0,0,0,0,0,0},
+{"MAURITANIA",0,0,0,0,0,0,0,0,0,0,0},
+{"MR",0,0,0,0,0,0,0,0,0,0,0},
+{"MONTSERRAT",0,-240,-240,0,0,0,0,0,0,0,0},
+{"MS",0,-240,-240,0,0,0,0,0,0,0,0},
+{"MALTA",0,60,120,3,5,0,120,10,5,0,180},
+{"MT",0,60,120,3,5,0,120,10,5,0,180},
+{"MAURITIUS",0,240,240,0,0,0,0,0,0,0,0},
+{"MU",0,240,240,0,0,0,0,0,0,0,0},
+{"MALDIVES",0,300,300,0,0,0,0,0,0,0,0},
+{"MV",0,300,300,0,0,0,0,0,0,0,0},
+{"MALAWI",0,120,120,0,0,0,0,0,0,0,0},
+{"MW",0,120,120,0,0,0,0,0,0,0,0},
+{"MEXICO",0,-360,-360,0,0,0,0,0,0,0,0},
+{"MX",0,-360,-360,0,0,0,0,0,0,0,0},
+{"MALAYSIA",0,480,480,0,0,0,0,0,0,0,0},
+{"MY",0,480,480,0,0,0,0,0,0,0,0},
+{"MOZAMBIQUE",0,120,120,0,0,0,0,0,0,0,0},
+{"MZ",0,120,120,0,0,0,0,0,0,0,0},
+{"NAMIBIA",0,120,120,0,0,0,0,0,0,0,0},
+{"NA",0,120,120,0,0,0,0,0,0,0,0},
+{"NEW_CALEDONIA",0,660,660,0,0,0,0,0,0,0,0},
+{"NC",0,660,660,0,0,0,0,0,0,0,0},
+{"NIGER",0,60,60,0,0,0,0,0,0,0,0},
+{"NE",0,60,60,0,0,0,0,0,0,0,0},
+{"NORFOLK_ISLAND",0,660,720,10,1,0,120,4,1,0,180},
+{"NF",0,660,720,10,1,0,120,4,1,0,180},
+{"NIGERIA",0,60,60,0,0,0,0,0,0,0,0},
+{"NG",0,60,60,0,0,0,0,0,0,0,0},
+{"NICARAGUA",0,-360,-360,0,0,0,0,0,0,0,0},
+{"NI",0,-360,-360,0,0,0,0,0,0,0,0},
+{"NETHERLANDS",0,60,120,3,5,0,120,10,5,0,180},
+{"NL",0,60,120,3,5,0,120,10,5,0,180},
+{"NORWAY",0,60,120,3,5,0,120,10,5,0,180},
+{"NO",0,60,120,3,5,0,120,10,5,0,180},
+{"NEPAL",0,345,345,0,0,0,0,0,0,0,0},
+{"NP",0,345,345,0,0,0,0,0,0,0,0},
+{"NAURU",0,720,720,0,0,0,0,0,0,0,0},
+{"NR",0,720,720,0,0,0,0,0,0,0,0},
+{"NIUE",0,-660,-660,0,0,0,0,0,0,0,0},
+{"NU",0,-660,-660,0,0,0,0,0,0,0,0},
+{"NEW_ZEALAND",0,720,780,9,5,0,120,4,1,0,180},
+{"NZ",0,720,780,9,5,0,120,4,1,0,180},
+{"OMAN",0,240,240,0,0,0,0,0,0,0,0},
+{"OM",0,240,240,0,0,0,0,0,0,0,0},
+{"PANAMA",0,-300,-300,0,0,0,0,0,0,0,0},
+{"PA",0,-300,-300,0,0,0,0,0,0,0,0},
+{"PERU",0,-300,-300,0,0,0,0,0,0,0,0},
+{"PE",0,-300,-300,0,0,0,0,0,0,0,0},
+{"FRENCH_POLYNESIA",0,-600,-600,0,0,0,0,0,0,0,0},
+{"PF",0,-600,-600,0,0,0,0,0,0,0,0},
+{"PAPUA_NEW_GUINEA",0,600,600,0,0,0,0,0,0,0,0},
+{"PG",0,600,600,0,0,0,0,0,0,0,0},
+{"PHILIPPINES",1,480,480,0,0,0,0,0,0,0,0},
+{"PH",1,480,480,0,0,0,0,0,0,0,0},
+{"PAKISTAN",0,300,300,0,0,0,0,0,0,0,0},
+{"PK",0,300,300,0,0,0,0,0,0,0,0},
+{"POLAND",0,60,120,3,5,0,120,10,5,0,180},
+{"PL",0,60,120,3,5,0,120,10,5,0,180},
+{"ST_PIERRE_AND_MIQUELON",0,-180,-120,3,2,0,120,11,1,0,120},
+{"PM",0,-180,-120,3,2,0,120,11,1,0,120},
+{"PITCAIRN",0,-480,-480,0,0,0,0,0,0,0,0},
+{"PN",0,-480,-480,0,0,0,0,0,0,0,0},
+{"PUERTO_RICO",0,-240,-240,0,0,0,0,0,0,0,0},
+{"PR",0,-240,-240,0,0,0,0,0,0,0,0},
+{"PALESTINE",0,120,180,3,4,4,3000,10,4,4,3000},
+{"PS",0,120,180,3,4,4,3000,10,4,4,3000},
+{"PORTUGAL",0,0,60,3,5,0,60,10,5,0,120},
+{"PT",0,0,60,3,5,0,60,10,5,0,120},
+{"PALAU",1,540,540,0,0,0,0,0,0,0,0},
+{"PW",1,540,540,0,0,0,0,0,0,0,0},
+{"PARAGUAY",0,-180,-180,0,0,0,0,0,0,0,0},
+{"PY",0,-180,-180,0,0,0,0,0,0,0,0},
+{"QATAR",0,180,180,0,0,0,0,0,0,0,0},
+{"QA",0,180,180,0,0,0,0,0,0,0,0},
+{"R_UNION",0,240,240,0,0,0,0,0,0,0,0},
+{"RE",0,240,240,0,0,0,0,0,0,0,0},
+{"ROMANIA",0,120,180,3,5,0,180,10,5,0,240},
+{"RO",0,120,180,3,5,0,180,10,5,0,240},
+{"SERBIA",0,60,120,3,5,0,120,10,5,0,180},
+{"RS",0,60,120,3,5,0,120,10,5,0,180},
+{"RUSSIA",0,180,180,0,0,0,0,0,0,0,0},
+{"RU",0,180,180,0,0,0,0,0,0,0,0},
+{"RWANDA",0,120,120,0,0,0,0,0,0,0,0},
+{"RW",0,120,120,0,0,0,0,0,0,0,0},
+{"SAUDI_ARABIA",0,180,180,0,0,0,0,0,0,0,0},
+{"SA",0,180,180,0,0,0,0,0,0,0,0},
+{"SOLOMON_ISLANDS",0,660,660,0,0,0,0,0,0,0,0},
+{"SB",0,660,660,0,0,0,0,0,0,0,0},
+{"SEYCHELLES",0,240,240,0,0,0,0,0,0,0,0},
+{"SC",0,240,240,0,0,0,0,0,0,0,0},
+{"SUDAN",0,120,120,0,0,0,0,0,0,0,0},
+{"SD",0,120,120,0,0,0,0,0,0,0,0},
+{"SWEDEN",2,60,120,3,5,0,120,10,5,0,180},
+{"SE",2,60,120,3,5,0,120,10,5,0,180},
+{"SINGAPORE",0,480,480,0,0,0,0,0,0,0,0},
+{"SG",0,480,480,0,0,0,0,0,0,0,0},
+{"ST_HELENA",0,0,0,0,0,0,0,0,0,0,0},
+{"SH",0,0,0,0,0,0,0,0,0,0,0},
+{"SLOVENIA",0,60,120,3,5,0,120,10,5,0,180},
+{"SI",0,60,120,3,5,0,120,10,5,0,180},
+{"SVALBARD_AND_JAN_MAYEN",0,60,120,3,5,0,120,10,5,0,180},
+{"SJ",0,60,120,3,5,0,120,10,5,0,180},
+{"SLOVAKIA",0,60,120,3,5,0,120,10,5,0,180},
+{"SK",0,60,120,3,5,0,120,10,5,0,180},
+{"SIERRA_LEONE",0,0,0,0,0,0,0,0,0,0,0},
+{"SL",0,0,0,0,0,0,0,0,0,0,0},
+{"SAN_MARINO",0,60,120,3,5,0,120,10,5,0,180},
+{"SM",0,60,120,3,5,0,120,10,5,0,180},
+{"SENEGAL",0,0,0,0,0,0,0,0,0,0,0},
+{"SN",0,0,0,0,0,0,0,0,0,0,0},
+{"SOMALIA",0,180,180,0,0,0,0,0,0,0,0},
+{"SO",0,180,180,0,0,0,0,0,0,0,0},
+{"SURINAME",0,-180,-180,0,0,0,0,0,0,0,0},
+{"SR",0,-180,-180,0,0,0,0,0,0,0,0},
+{"SOUTH_SUDAN",0,120,120,0,0,0,0,0,0,0,0},
+{"SS",0,120,120,0,0,0,0,0,0,0,0},
+{"SAO_TOME_AND_PRINCIPE",0,0,0,0,0,0,0,0,0,0,0},
+{"ST",0,0,0,0,0,0,0,0,0,0,0},
+{"EL_SALVADOR",0,-360,-360,0,0,0,0,0,0,0,0},
+{"SV",0,-360,-360,0,0,0,0,0,0,0,0},
+{"ST_MAARTEN_DUTCH",0,-240,-240,0,0,0,0,0,0,0,0},
+{"SX",0,-240,-240,0,0,0,0,0,0,0,0},
+{"SYRIA",0,180,180,0,0,0,0,0,0,0,0},
+{"SY",0,180,180,0,0,0,0,0,0,0,0},
+{"ESWATINI_SWAZILAND",0,120,120,0,0,0,0,0,0,0,0},
+{"SZ",0,120,120,0,0,0,0,0,0,0,0},
+{"TURKS_AND_CAICOS_IS",0,-300,-240,3,2,0,120,11,1,0,120},
+{"TC",0,-300,-240,3,2,0,120,11,1,0,120},
+{"CHAD",0,60,60,0,0,0,0,0,0,0,0},
+{"TD",0,60,60,0,0,0,0,0,0,0,0},
+{"FRENCH_S_TERR",0,300,300,0,0,0,0,0,0,0,0},
+{"TF",0,300,300,0,0,0,0,0,0,0,0},
+{"TOGO",0,0,0,0,0,0,0,0,0,0,0},
+{"TG",0,0,0,0,0,0,0,0,0,0,0},
+{"THAILAND",0,420,420,0,0,0,0,0,0,0,0},
+{"TH",0,420,420,0,0,0,0,0,0,0,0},
+{"TAJIKISTAN",0,300,300,0,0,0,0,0,0,0,0},
+{"TJ",0,300,300,0,0,0,0,0,0,0,0},
+{"TOKELAU",0,780,780,0,0,0,0,0,0,0,0},
+{"TK",0,780,780,0,0,0,0,0,0,0,0},
+{"EAST_TIMOR",0,540,540,0,0,0,0,0,0,0,0},
+{"TL",0,540,540,0,0,0,0,0,0,0,0},
+{"TURKMENISTAN",0,300,300,0,0,0,0,0,0,0,0},
+{"TM",0,300,300,0,0,0,0,0,0,0,0},
+{"TUNISIA",0,60,60,0,0,0,0,0,0,0,0},
+{"TN",0,60,60,0,0,0,0,0,0,0,0},
+{"TONGA",0,780,780,0,0,0,0,0,0,0,0},
+{"TO",0,780,780,0,0,0,0,0,0,0,0},
+{"TURKEY",0,180,180,0,0,0,0,0,0,0,0},
+{"TR",0,180,180,0,0,0,0,0,0,0,0},
+{"TRINIDAD_AND_TOBAGO",0,-240,-240,0,0,0,0,0,0,0,0},
+{"TT",0,-240,-240,0,0,0,0,0,0,0,0},
+{"TUVALU",0,720,720,0,0,0,0,0,0,0,0},
+{"TV",0,720,720,0,0,0,0,0,0,0,0},
+{"TAIWAN",2,480,480,0,0,0,0,0,0,0,0},
+{"TW",2,480,480,0,0,0,0,0,0,0,0},
+{"TANZANIA",0,180,180,0,0,0,0,0,0,0,0},
+{"TZ",0,180,180,0,0,0,0,0,0,0,0},
+{"UKRAINE",0,120,180,3,5,0,180,10,5,0,240},
+{"UA",0,120,180,3,5,0,180,10,5,0,240},
+{"UGANDA",0,180,180,0,0,0,0,0,0,0,0},
+{"UG",0,180,180,0,0,0,0,0,0,0,0},
+{"US_MINOR_OUTLYING_ISLANDS",0,-660,-660,0,0,0,0,0,0,0,0},
+{"UM",0,-660,-660,0,0,0,0,0,0,0,0},
+{"UNITED_STATES",1,-300,-240,3,2,0,120,11,1,0,120},
+{"USA",1,-300,-240,3,2,0,120,11,1,0,120},
+{"US",1,-300,-240,3,2,0,120,11,1,0,120},
+{"URUGUAY",0,-180,-180,0,0,0,0,0,0,0,0},
+{"UY",0,-180,-180,0,0,0,0,0,0,0,0},
+{"UZBEKISTAN",0,300,300,0,0,0,0,0,0,0,0},
+{"UZ",0,300,300,0,0,0,0,0,0,0,0},
+{"VATICAN_CITY",0,60,120,3,5,0,120,10,5,0,180},
+{"VA",0,60,120,3,5,0,120,10,5,0,180},
+{"ST_VINCENT",0,-240,-240,0,0,0,0,0,0,0,0},
+{"VC",0,-240,-240,0,0,0,0,0,0,0,0},
+{"VENEZUELA",0,-240,-240,0,0,0,0,0,0,0,0},
+{"VE",0,-240,-240,0,0,0,0,0,0,0,0},
+{"VIRGIN_ISLANDS_UK",0,-240,-240,0,0,0,0,0,0,0,0},
+{"VG",0,-240,-240,0,0,0,0,0,0,0,0},
+{"VIRGIN_ISLANDS_US",0,-240,-240,0,0,0,0,0,0,0,0},
+{"VI",0,-240,-240,0,0,0,0,0,0,0,0},
+{"VIETNAM",0,420,420,0,0,0,0,0,0,0,0},
+{"VN",0,420,420,0,0,0,0,0,0,0,0},
+{"VANUATU",0,660,660,0,0,0,0,0,0,0,0},
+{"VU",0,660,660,0,0,0,0,0,0,0,0},
+{"WALLIS_AND_FUTUNA",0,720,720,0,0,0,0,0,0,0,0},
+{"WF",0,720,720,0,0,0,0,0,0,0,0},
+{"SAMOA_WESTERN",0,780,780,0,0,0,0,0,0,0,0},
+{"WS",0,780,780,0,0,0,0,0,0,0,0},
+{"YEMEN",0,180,180,0,0,0,0,0,0,0,0},
+{"YE",0,180,180,0,0,0,0,0,0,0,0},
+{"MAYOTTE",0,180,180,0,0,0,0,0,0,0,0},
+{"YT",0,180,180,0,0,0,0,0,0,0,0},
+{"SOUTH_AFRICA",2,120,120,0,0,0,0,0,0,0,0},
+{"ZA",2,120,120,0,0,0,0,0,0,0,0},
+{"ZAMBIA",0,120,120,0,0,0,0,0,0,0,0},
+{"ZM",0,120,120,0,0,0,0,0,0,0,0},
+{"ZIMBABWE",0,120,120,0,0,0,0,0,0,0,0},
+{"ZW",0,120,120,0,0,0,0,0,0,0,0}};
+static int weekday(int y, int m, int d) { static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4}; if (m < 3) y--; return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7; }
+static long rule_minute(int y, int m, int w, int d, int t) {
+    static const int before[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    int len[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}, leap = (y % 4 == 0 && y % 100) || y % 400 == 0;
+    len[1] += leap;
+    int day = 1 + (d - weekday(y, m, 1) + 7) % 7 + (w - 1) * 7;
+    while (day > len[m - 1]) day -= 7;
+    return (before[m - 1] + (m > 2 ? leap : 0) + day - 1) * 1440L + t;
+}
+static struct tm local_in(const char *name, int *style, int line) {
+    char key[80]; size_t i = 0;
+    for (; name[i] && i < 79; i++) key[i] = name[i] == ' ' ? '_' : (char)toupper((unsigned char)name[i]);
+    key[i] = 0;
+    for (size_t k = 0; k < sizeof COUNTRIES / sizeof *COUNTRIES; k++) {
+        const country *c = &COUNTRIES[k];
+        if (strcmp(c->name, key)) continue;
+        time_t now = time(NULL), shifted = now + c->std * 60;
+        struct tm a = *gmtime(&shifted);
+        int offset = c->std;
+        if (c->sm) {
+            int y = a.tm_year + 1900;
+            long from = rule_minute(y, c->sm, c->sw, c->sd, c->st), to = rule_minute(y, c->em, c->ew, c->ed, c->et);
+            long s = a.tm_yday * 1440L + a.tm_hour * 60 + a.tm_min, d = s + c->dst - c->std;
+            if (from < to ? (s >= from && d < to) : (s >= from || d < to)) offset = c->dst;
+        }
+        shifted = now + offset * 60;
+        if (style) *style = c->style;
+        return *gmtime(&shifted);
+    }
+    stop("unknown country name", line);
+    return *gmtime(&(time_t){0});
+}
+static const char *date_format(const char *country_name, const char *pattern, int line) {
+    struct tm t = local_in(country_name, NULL, line);
+    char *out = room((long long)strlen(pattern) * 4 + 8, 1), *w = out;
+    for (const char *p = pattern; *p;) {
+        if (!strncmp(p, "YYYY", 4)) { w += sprintf(w, "%04d", t.tm_year + 1900); p += 4; }
+        else if (!strncmp(p, "DD", 2)) { w += sprintf(w, "%02d", t.tm_mday); p += 2; }
+        else if (!strncmp(p, "MM", 2)) { w += sprintf(w, "%02d", t.tm_mon + 1); p += 2; }
+        else if (!strncmp(p, "hh", 2)) { w += sprintf(w, "%02d", t.tm_hour); p += 2; }
+        else if (!strncmp(p, "mm", 2)) { w += sprintf(w, "%02d", t.tm_min); p += 2; }
+        else if (!strncmp(p, "ss", 2)) { w += sprintf(w, "%02d", t.tm_sec); p += 2; }
+        else *w++ = *p++;
+    }
+    *w = 0;
+    return out;
+}
+static const char *date_today(const char *c, int line) {
+    int style = 0; local_in(c, &style, line);
+    return date_format(c, style == 1 ? "MM/DD/YYYY" : style == 2 ? "YYYY-MM-DD" : "DD-MM-YYYY", line);
+}
+static const char *date_time(const char *c, int line) { return date_format(c, "hh:mm:ss", line); }
+static const char *date_day(const char *c, int line) {
+    static const char *days[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    return days[local_in(c, NULL, line).tm_wday];
+}
+"##;
+const TIME_RUNTIME: &str = r##"#ifdef _WIN32
+__declspec(dllimport) int __stdcall QueryPerformanceCounter(long long *);
+__declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long *);
+__declspec(dllimport) void __stdcall Sleep(unsigned long);
+static double seconds_now(void) { long long n, f; QueryPerformanceCounter(&n); QueryPerformanceFrequency(&f); return (double)n / (double)f; }
+static void pause_for(double s) { if (s > 0) Sleep((unsigned long)(s * 1000)); }
+#else
+#include <unistd.h>
+#include <sys/time.h>
+static double seconds_now(void) { struct timeval t; gettimeofday(&t, NULL); return t.tv_sec + t.tv_usec / 1e6; }
+static void pause_for(double s) { while (s > 0) { double part = s > 1 ? 1 : s; usleep((unsigned)(part * 1e6)); s -= part; } }
+#endif
+static double started = 0;
+"##;
+
+const MATH_RUNTIME: &str = r##"#define TOTALS(k, t) \
+static t sum_##k(const t *d, long long n, int line) { t s = 0; for (long long i = 0; i < n; i++) s += d[i]; return s; } \
+static double avg_##k(const t *d, long long n, int line) { if (!n) stop("the list is empty", line); return (double)sum_##k(d, n, line) / n; } \
+static t max_##k(const t *d, long long n, int line) { if (!n) stop("the list is empty", line); t m = d[0]; for (long long i = 1; i < n; i++) if (d[i] > m) m = d[i]; return m; } \
+static t min_##k(const t *d, long long n, int line) { if (!n) stop("the list is empty", line); t m = d[0]; for (long long i = 1; i < n; i++) if (d[i] < m) m = d[i]; return m; }
+TOTALS(int, long long) TOTALS(double, double)
+static long long factorial(long long n, int line) { if (n < 0 || n > 20) stop("factorial works from 0 to 20", line); long long r = 1; while (n > 1) r *= n--; return r; }
+static bool is_prime(long long n) { if (n < 2) return false; for (long long i = 2; i <= n / i; i++) if (n % i == 0) return false; return true; }
+static long long gcd(long long a, long long b) { while (b) { long long t = a % b; a = b; b = t; } return a < 0 ? -a : a; }
+static long long lcm(long long a, long long b) { long long g = gcd(a, b); if (!g) return 0; long long r = a / g * b; return r < 0 ? -r : r; }
+static double round_to(double x, long long places) { double f = pow(10, (double)places), y = x * f; return (y < 0 ? ceil(y - 0.5) : floor(y + 0.5)) / f; }
+"##;
 
 // ---------------- Command line ----------------
 // Reads a file and everything it imports into one list of tokens (imports first).
@@ -1869,12 +2729,16 @@ fn compile(path: &str) -> Result<Option<String>, String> {
         (Tok::Ident(a), Tok::Ident(n)) if a == "struct" => Some((n.clone(), vec![])),
         _ => None,
     }).collect();
-    let mut p = Parser { t: tokens, i: 0, depth: 0, errs, tables: false, structs, designs: vec![] };
+    let mut p = Parser { t: tokens, i: 0, depth: 0, errs, tables: false, dates: false, times: false, maths: false, randoms: false, structs, designs: vec![], methods: vec![] };
     let (consts, funcs) = p.program();
     let mut g = Gen::default();
     let mut errs = std::mem::take(&mut p.errs);
     if errs.is_empty() {
         g.structs = std::mem::take(&mut p.structs);
+        g.dates = p.dates;
+        g.times = p.times;
+        g.maths = p.maths;
+        g.randoms = p.randoms;
         g.designs = std::mem::take(&mut p.designs);
         g.program(&consts, &funcs);
         errs = std::mem::take(&mut g.errs);
@@ -1930,10 +2794,11 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
+        ["-v"] | ["-V"] | ["--version"] => { println!("horn {}", env!("CARGO_PKG_VERSION")); Ok(0) }
         ["build"] => build("horn_project"),
         ["build", name] => build(name),
         ["run", file] => run(file),
-        _ => Err("usage:\n  horn build [name]\n  horn run <file.horn>".into()),
+        _ => Err("usage:\n  horn build [name]\n  horn run <file.horn>\n  horn --version".into()),
     };
     match result {
         Ok(code) => std::process::exit(code),

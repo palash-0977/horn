@@ -1,0 +1,18 @@
+import horndate
+import horntime
+
+fn main {
+    println(date.INDIA)                 // 31-12-2026
+    println(date.USA)                   // 12/30/2026
+    println(date.time("JAPAN"))         // time now in Japan
+    println(date.day("UK"))             // weekday in the UK
+    println(date.format("INDIA", "DD/MM/YYYY hh:mm:ss"))
+    println("------------------x----------------")
+
+    int start = time(ms)
+    for(i in range(1, 1000)) {
+        println(i)
+    }
+    println("Took", time(ms) - start, "ms")
+    sleep(2, s)                         // wait 2 seconds
+}

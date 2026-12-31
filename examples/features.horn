@@ -1,0 +1,82 @@
+struct Student {
+    string name
+    int marks
+
+    fn greet() {
+        println("Hi " + self.name)
+    }
+    fn add(n: int = 1) -> int {
+        self.marks += n
+        return self.marks
+    }
+}
+
+fn toppers(all: list<Student>) -> list<string> {
+    list<string> names
+    for(s in all) {
+        if s.marks >= 80 { names.add[len(names)] = s.name }
+    }
+    return names
+}
+fn count_up(d: dict<int>) -> dict<int> {
+    d["x"] += 1
+    return d
+}
+fn fresh() -> dict<int> {
+    dict<int> d = {"x": 1}
+    return d
+}
+fn safe(t: string) -> int {
+    try {
+        return int(t)
+    } catch e {
+        println("bad:", e)
+    }
+    return -1
+}
+
+fn main {
+    list<Student> students = {Student("Ram", 85), Student("Raju", 60)}
+    students.add[9] = Student("Rahul", 90)
+    students[1].marks = 95
+    students[1].greet()
+    println(students[1].add())
+    println(students[0].add(5))
+    println(students)
+    println(toppers(students))
+    list<string> t = toppers(students)
+    println(len(t))
+    dict<int> d = fresh()
+    dict e = count_up(d)
+    println(d, e)
+    for(i in range(1, 6)) {
+        match i {
+            1 { println("one") }
+            2, 3 { println("two or three") }
+            else { println("big") }
+        }
+    }
+    string cmd = "go"
+    match cmd { "go" { println("going") } else { println("stop") } }
+
+    var step = 0
+    try {
+        step = 1
+        list<int> n = {1}
+        step = 2
+        println(n[5])
+    } catch err {
+        println("caught:", err, "at step", step)
+    }
+    for(i in range(0, 300)) {
+        try {
+            if i < 299 { continue }
+            println(10 / (i - i))
+        } catch err { println(err) }
+    }
+    println(safe("12"), safe("abc"))
+    try { println(file.read("nope.txt")) } catch err { println(err) }
+    try { dict m = {"a": 1}
+          println(m["zz"]) } catch err { println(err) }
+    println(students[9].name)
+}

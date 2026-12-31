@@ -1,0 +1,32 @@
+import hornrandom
+
+fn main {
+    int x = 1...20
+    int secret = random.x
+    const MAX = 5
+    list<int> guesses
+    bool won = false
+
+    println("Guess a number from 1 to 20. You have", MAX, "tries.")
+
+    while len(guesses) < MAX && !won {
+        int guess = input("Enter your number: ")
+        guesses.add[len(guesses)] = guess
+        println("Guess", len(guesses), "of", MAX)
+        println("Your guesses:", guesses)
+
+        if guess == secret {
+            won = true
+        } else if guess < secret {
+            println("Higher")
+        } else {
+            println("Lower")
+        }
+    }
+
+    if won {
+        println("You win! Guesses used:", len(guesses))
+    } else {
+        println("You lose! The number was", secret)
+    }
+}
