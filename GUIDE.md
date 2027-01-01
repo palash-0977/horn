@@ -1,304 +1,491 @@
-# Horn Language Guide
+# Horn Language Guide (1.4.0)
 
-Horn is a compiled language. The compiler is written in Rust; it turns Horn code into C and then into a program.
+## Install
 
-## 1. Setup
+1. Download `horn-setup.exe` from https://github.com/palash-0977/horn/releases/latest (64-bit Windows).
+2. Run it. If Windows warns you, choose **More info**, then **Run anyway**.
+3. Open a new terminal and type `horn -v` to check the version.
+4. Type `horn build`, then `cd horn_project`.
+5. Edit `file.horn`, save it, and type `horn run file.horn`.
 
-You need Rust (https://rustup.rs) and GCC or Clang.
+## 1. Your first program
 
-```
-horn/
-├── Cargo.toml
-└── src/
-    └── main.rs
-```
-
-Inside the `horn` folder (repeat whenever `main.rs` changes):
-
-```
-cargo install --path . --force
-```
-
-Create and run a program:
-
-```
-horn build
-cd horn_project
-horn run file.horn
-```
-
-`horn build myname` picks another folder name. An existing `file.horn` is not overwritten.
-
-## 2. Boilerplate and printing
-
-Code goes inside `fn main`.
+Every program starts in fn main. Save it as file.horn and type: horn run file.horn
 
 ```
 fn main {
-    print("hello world1")
-    print("Hello World2")
-    println("Hello1")
-    println("Hello2")
-    print("World", nextline)
-    print("World2", nextline)
-    println("Age:", 12)
+    println("Hello World")
 }
 ```
 
 Output:
 
 ```
-hello world1Hello World2Hello1
-Hello2
-World
-World2
-Age: 12
+Hello World
 ```
 
-## 3. Comments
+## 2. Printing
+
+print stays on the same line and println ends it. Commas add a space. {name} puts a value inside text. Lines starting with // are comments.
 
 ```
-// one line
-# also one line
-/* many
-   lines */
-```
-
-## 4. Variables
-
-| Type | Holds | Example |
-|---|---|---|
-| `int` | whole numbers | `int x = 9` |
-| `double` | precise decimals | `double d = 2.5655` |
-| `float` | smaller decimals | `float f = 7.9` |
-| `char` | one English character | `char a = "A"` |
-| `string` | text | `string name = "Ram"` |
-| `bool` | true or false | `bool ok = true` |
-
-`let` cannot change, `var` can change, and `const` is a fixed value that may sit outside functions.
-
-## 5. Operators and conditions
-
-`+ - * / %`, `== != < > <= >=` (also `≤ ≥ ≠`), `&& || !`, `x++`, `x--`, `+=`, `-=`.
-`int / int` drops the decimal part.
-
-```
-if x > 5 {
-    println("big")
-} else if x > 2 {
-    println("medium")
-} else {
-    println("small")
+fn main {
+    // a comment
+    string name = "Ram"
+    print("Hi ")
+    println(name)
+    println("Age:", 12)
+    println("Hello {name}")
 }
 ```
 
-## 6. Functions
+Output:
 
 ```
+Hi Ram
+Age: 12
+Hello Ram
+```
+
+## 3. Variables
+
+Types: int, double, float, bool, char and string. var can change, let cannot, const is a fixed value.
+
+```
+fn main {
+    int age = 12
+    double price = 9.5
+    bool ok = true
+    var score = 10
+    score += 5
+    const MAX = 100
+    println(age, price, ok, score, MAX)
+}
+```
+
+Output:
+
+```
+12 9.5 true 15 100
+```
+
+## 4. Input
+
+input() converts the answer to the type of the variable and asks again if it is wrong.
+
+```
+fn main {
+    string name = input("Name: ")
+    int age = input("Age: ")
+    println("{name} will be", age + 1)
+}
+```
+
+Typed: Ram, 12
+
+Output:
+
+```
+Name: Age: Ram will be 13
+```
+
+## 5. Conditions
+
+Compare with == != < > <= >= and join conditions with && (and), || (or), ! (not).
+
+```
+fn main {
+    int marks = 72
+    if marks >= 80 {
+        println("Great")
+    } else if marks >= 40 {
+        println("Pass")
+    } else {
+        println("Try again")
+    }
+}
+```
+
+Output:
+
+```
+Pass
+```
+
+## 6. Loops
+
+1...5 includes both ends. range(1, 5) stops before 5. while repeats while true, and loop runs until break.
+
+```
+fn main {
+    for(i in 1...5) { print(i) }
+    println("")
+    var n = 0
+    while n < 3 { n++ }
+    loop {
+        n++
+        if n == 10 { break }
+    }
+    println(n)
+}
+```
+
+Output:
+
+```
+12345
+10
+```
+
+## 7. Functions
+
+Reuse code with fn. Inputs can have default values, and -> gives the return type.
+
+```
+fn greet(name: string = "friend") {
+    println("Hello {name}")
+}
 fn add(a: int, b: int) -> int {
     return a + b
 }
+fn main {
+    greet()
+    println(add(2, 3))
+}
 ```
 
-`int a` also works for inputs. Leave out `-> type` if nothing is returned.
-
-## 7. Loops
+Output:
 
 ```
-for(x <= 50, x++) { }          // x must exist already
-for(i in range(1, 6)) { }      // 1 2 3 4 5
-for(i in range(10, 0, -3)) { } // 10 7 4 1
-for(c in name) { }             // letters or items
-for(n in reverse(nums)) { }    // from the end
-while x < 10 { }
-loop { break }
+Hello friend
+5
 ```
 
-`break` leaves a loop; `continue` goes to the next turn.
+## 8. Lists
 
-## 8. Arrays
-
-Fixed length, positions start at 0.
+A list can grow and shrink. Positions start at 0. nums[1...2] takes a slice.
 
 ```
-string students = {"raju", "ram"}
-int marks[3] = {10, 20, 30}
-println(students)      // {"raju", "ram"}
-println(marks[0])      // 10
-println(len(marks))    // 3
+fn main {
+    list<int> nums = {5, 2, 8}
+    nums.add[3] = 1
+    nums.replace[0] = 9
+    nums.remove[1]
+    nums.sort[]
+    println(nums)
+    println(nums[0...1], len(nums))
+}
 ```
 
-## 9. Lists
+Output:
 
 ```
-list<int> nums = {1,2,3,4,5,6,7,8,9}
-list<string> names          // empty
-list<any> mixed = {"Ram", 20, 88.5}
+{1, 8, 9}
+{1, 8} 3
 ```
 
-Each result starts from the full `nums`:
+## 9. Arrays
 
-| Code | Result |
-|---|---|
-| `nums.add[10] = 11` | `{1, 2, 3, 4, 5, 6, 7, 8, 9, 11}` |
-| `nums.remove[1]` | `{1, 3, 4, 5, 6, 7, 8, 9}` |
-| `nums.replace[0] = 10` | `{10, 2, 3, 4, 5, 6, 7, 8, 9}` |
-| `nums.ls[1] = 10` | `{2, 10, 3, 4, 5, 6, 7, 8, 9}` |
-| `nums.rs[1] = 10` | `{1, 10, 2, 3, 4, 5, 6, 7, 8}` |
-| `nums.reverse[]` | `{9, 8, 7, 6, 5, 4, 3, 2, 1}` |
-
-Also `nums.sort[]`, `nums.clear[]`, `find(nums, 3)` and `contains(nums, 3)`.
-Items of a `list<any>` can be stored and printed, not calculated with.
-
-## 10. Input
+An array has a fixed length. Use a list when the number of items changes.
 
 ```
-string name = input("Name: ")
-int age = input("Age: ")          // asks again if not a number
-list<string> names = {$name$}     // splits at commas
+fn main {
+    int marks[3] = {70, 80, 90}
+    for(m in marks) { println(m) }
+}
 ```
 
-## 11. Text
+Output:
 
-For `string t = "hello World"`:
+```
+70
+80
+90
+```
 
-| Code | Result |
-|---|---|
-| `t.upper()` | `HELLO WORLD` |
-| `t.lower()`, `t.small()` | `hello world` |
-| `t.capitalize()` | `Hello world` |
-| `t.title()` | `Hello World` |
-| `t.swapcase()` | `HELLO wORLD` |
-| `t.reverse()` | `dlroW olleh` |
-| `t.replace("World", "Horn")` | `hello Horn` |
-| `t.count("l")` | `3` |
-| `t.find("World")` | `6` |
+## 10. Text
 
-Also `strip`, `repeat`, `contains`, `startswith`, `endswith`, `isdigit`.
-`"a,b".split(",")` gives `{"a", "b"}`, and `", ".join({"a", "b"})` gives `a, b`.
-To keep a change, store it: `t = t.upper()`.
+Text methods return new text. Print the result or store it.
 
-## 12. Structs
+```
+fn main {
+    string t = "horn language"
+    println(t.upper())
+    println(t.title())
+    println(t.replace("horn", "my"))
+    println(t.split(" "))
+    println(t[0...3])
+}
+```
+
+Output:
+
+```
+HORN LANGUAGE
+Horn Language
+my language
+{"horn", "language"}
+horn
+```
+
+## 11. Structs and methods
+
+A struct groups values. A method is a function inside it, and self means this value.
 
 ```
 struct Student {
     string name
-    int age
+    int marks
+    fn greet() {
+        println("Hi {self.name}")
+    }
 }
 fn main {
-    Student s = Student("Ram", 12)
-    s.age += 1
-    println(s)        // Student{name: Ram, age: 13}
-}
-```
-
-## 13. Dictionaries
-
-```
-dict marks = {"Ram": 80, "Raju": 75}
-println(marks["Ram"])      // 80
-marks["Rahul"] = 90
-marks.remove["Raju"]
-println(marks)             // {"Ram": 80, "Rahul": 90}
-```
-
-Also `len(marks)`, `contains(marks, "Ram")`, `for(k in marks)` and `dict<any>`.
-
-## 14. Files
-
-```
-file.write("score.txt", "500")
-file.append("score.txt", "0")
-println(file.read("score.txt"))      // 5000
-println(file.exists("score.txt"))    // true
-```
-
-## 15. Tables
-
-```
-import horntables
-
-design card {
-    corner = "*"
-    side = "!"
-    line = "="
-    between = " -> "
-    title = "Student Card"
-    divider = "yes"
-}
-
-fn main {
-    table.list<any> info = {"name": "Ram", "age": 12}
-    println(info, "card")
+    list<Student> all = {Student("Ram", 70), Student("Raju", 90)}
+    all.sort[marks, desc]
+    for(s in all) { s.greet() }
 }
 ```
 
 Output:
 
 ```
-*==============*
-! Student Card !
-*==============*
-! name -> Ram  !
-*==============*
-! age -> 12    !
-*==============*
+Hi Raju
+Hi Ram
 ```
 
-Built-in designs: `simple`, `double`, `grid`, `markdown`, `plain`.
-`info["age"] = 13` changes or adds a row; `info.remove["age"]` removes one.
+## 12. Enums and match
 
-## 16. Conversion and math
+An enum is a fixed set of choices. match picks the block for a value.
 
-`str(x)`, `int("40")`, `double("2.5")`, `abs`, `min`, `max`, `sqrt`, `pow`, `round`, `random(1, 6)`.
+```
+enum Color { Red, Green }
+fn main {
+    Color c = Color.Green
+    match c {
+        Color.Red { println("Stop") }
+        Color.Green { println("Go") }
+    }
+}
+```
 
-## Default values, imports and colors
+Output:
+
+```
+Go
+```
+
+## 13. Dictionaries
+
+A dictionary finds a value by its name.
+
+```
+fn main {
+    dict marks = {"Ram": 80}
+    marks["Raju"] = 75
+    for(k in marks) { println(k, marks[k]) }
+}
+```
+
+Output:
+
+```
+Ram 80
+Raju 75
+```
+
+## 14. Handling errors
+
+If something fails inside try, the catch block runs and the program continues.
+
+```
+fn main {
+    try {
+        list<int> n = {1}
+        println(n[5])
+    } catch err {
+        println("Problem:", err)
+    }
+    println("Still running")
+}
+```
+
+Output:
+
+```
+Problem: array index out of range
+Still running
+```
+
+## 15. Files
+
+Write, add to and read text files.
+
+```
+fn main {
+    file.write("score.txt", "50")
+    file.append("score.txt", "0")
+    println(file.read("score.txt"))
+}
+```
+
+Output:
+
+```
+500
+```
+
+## 16. JSON
+
+JSON is a common text format for saving data.
+
+```
+import hornjson
+fn main {
+    dict<any> d = {"name": "Ram", "age": 12}
+    string text = json.write(d)
+    println(text)
+    dict back = json.read(text)
+    println(int(back["age"]) + 1)
+}
+```
+
+Output:
+
+```
+{"name":"Ram","age":12}
+13
+```
+
+## 17. Tables
+
+Show values in a box. Other designs: double, grid, markdown and plain.
+
+```
+import horntables
+fn main {
+    table.list<any> t = {"name": "Ram", "age": 12}
+    t["age"] = 13
+    println(t)
+}
+```
+
+Output:
+
+```
++-----------+
+| name: Ram |
+| age: 13   |
++-----------+
+```
+
+## 18. Math
+
+hornmath has roots, powers, rounding, totals and more.
+
+```
+import hornmath
+fn main {
+    list<int> n = {3, 9, 6}
+    println(math.sqrt(16), math.round(3.14159, 2))
+    println(math.sum(n), math.max(n), math.is_prime(7))
+}
+```
+
+Output:
+
+```
+4 3.14
+18 9 true
+```
+
+## 19. Random
+
+Pick from a range or list. Your numbers will be different each time.
+
+```
+import hornrandom
+fn main {
+    int x = 1...20
+    println(random.x)
+    println(random.number(1, 6))
+}
+```
+
+Output:
+
+```
+16
+4
+```
+
+## 20. Date and time
+
+Dates are written YYYY-MM-DD. Today's date and the timing shown will differ on your computer.
+
+```
+import horndate
+import horntime
+fn main {
+    println(date.INDIA)
+    println(date.days_between("2026-01-01", "2026-03-01"))
+    int start = time(ms)
+    sleep(100, ms)
+    println(time(ms) - start >= 100)
+}
+```
+
+Output:
+
+```
+01-01-2027
+59
+true
+```
+
+## 21. Web
+
+Download text or a file from the internet. It needs curl and a connection.
+
+```
+import hornweb
+fn main {
+    try {
+        println(web.get("https://example.com"))
+    } catch err {
+        println(err)
+    }
+}
+```
+
+## 22. Games
+
+horngame reads single keys and moves the cursor, for terminal games.
+
+```
+import horngame
+fn main {
+    game.clear()
+    game.move(5, 2)
+    println("@")
+    string key = game.key()
+    println("You pressed {key}")
+}
+```
+
+## 23. Your own files
+
+Put functions in utils.horn, then import that file from file.horn in the same folder.
 
 ```
 // utils.horn
-fn greet(name: string = "friend") {
-    println("Hello " + name)
+fn hello() {
+    println("Hello")
 }
-```
 
-```
 // file.horn
 import "utils.horn"
 fn main {
-    greet()                                 // Hello friend
-    greet("Ram")                            // Hello Ram
-    println("Error".color("red").bold())
+    hello()
 }
 ```
-
-Defaults are fixed values, and inputs with defaults come last. An imported file has no `fn main`; its path is relative to the file that imports it.
-Colors: black, red, green, yellow, blue, magenta, cyan, white. Also `bold()` and `underline()`.
-
-## 17. Errors
-
-Errors show the line, point at the problem and suggest a fix:
-
-```
-error: unknown variable 'nmae'
-  --> x.horn:2:13
-   |     println(nmae)
-   |             ^
-  help: declare it first, or write "nmae" if you meant text
-```
-
-| Message | Fix |
-|---|---|
-| `expected int, found double` | use `double` |
-| `'y' cannot be changed` | declare it with `var` |
-| `'c' has size 5 but 6 values` | make the array bigger |
-| `missing closing quote` | close the quote |
-| `this does not change the text` | store or print the result |
-| `tables need the horntables library` | add `import horntables` |
-| `runtime error ... array index out of range` | use a position that exists |
-| `runtime error ... key "zz" not found` | check with `contains` first |
-
-## 18. Not supported yet
-
-- Lists of structs or dictionaries, and passing a dictionary to a function.
-- Case changes for non-English letters. Lengths and positions count bytes.
-- Memory for text, lists and dictionaries is freed only when the program ends.

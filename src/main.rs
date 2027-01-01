@@ -66,7 +66,7 @@ fn lex(src: &str, errs: &mut Vec<Diag>) -> Vec<Token> {
                 if c[i] == '\\' && i + 1 < c.len() && c[i + 1] != '\n' {
                     i += 1;
                     text.push(match c[i] {
-                        'n' => '\n', 't' => '\t', '\\' => '\\', '"' => '"', '\'' => '\'',
+                        'n' => '\n', 't' => '\t', '\\' => '\\', '{' => '\u{1}', '"' => '"', '\'' => '\'',
                         _ => { err("unknown escape", "use \\n, \\t, \\\\ or \\\""); '?' }
                     });
                 } else if c[i] == '\0' {
@@ -97,7 +97,7 @@ fn lex(src: &str, errs: &mut Vec<Diag>) -> Vec<Token> {
 
 // ---------------- Tree ----------------
 #[derive(Clone, Copy, PartialEq)]
-enum Base { Int, Double, Float, Bool, Str, Char, Any, Table, Struct(usize), Void, Unknown }
+enum Base { Int, Double, Float, Bool, Str, Char, Any, Table, Struct(usize), Enum(usize), Void, Unknown }
 
 #[derive(Clone, Copy, PartialEq)]
 struct Ty { base: Base, array: bool, list: bool, dict: bool }
@@ -112,7 +112,7 @@ fn base_of(s: &str) -> Option<Base> {
 
 fn show(t: Ty) -> String {
     let n = match t.base { Base::Int => "int", Base::Double => "double", Base::Float => "float", Base::Bool => "bool",
-        Base::Str => "string", Base::Char => "char", Base::Any => "any", Base::Table => "table", Base::Struct(_) => "struct", Base::Void => "nothing", Base::Unknown => "unknown" };
+        Base::Str => "string", Base::Char => "char", Base::Any => "any", Base::Table => "table", Base::Struct(_) => "struct", Base::Enum(_) => "enum", Base::Void => "nothing", Base::Unknown => "unknown" };
     if t.dict { format!("dict<{n}>") } else if t.list { format!("list<{n}>") } else if t.array { format!("{n} array") } else { n.into() }
 }
 
@@ -131,6 +131,7 @@ enum Mode { Typed, Let, Var, Const }
 struct Decl { mode: Mode, ty: Option<Base>, list: bool, array: bool, size: Option<i64>, name: String, value: Option<Expr>, pos: Pos }
 
 enum Stmt {
+    SortBy(Expr, String, bool, Pos),
     Match(Expr, Vec<(Vec<Expr>, Vec<Stmt>)>, Vec<Stmt>),
     Try(Vec<Stmt>, String, Vec<Stmt>, Pos),
     Dict(String, Option<Base>, Vec<(Expr, Expr)>, Pos),
@@ -154,12 +155,12 @@ struct Func { name: String, params: Vec<(String, Ty, Pos, Option<Expr>)>, ret: T
 // ---------------- Parser ----------------
 const TEXT_METHODS: [&str; 21] = ["upper", "lower", "small", "capitalize", "title", "swapcase", "reverse", "strip", "replace", "repeat",
     "count", "find", "contains", "startswith", "endswith", "isdigit", "color", "bold", "underline", "split", "join"];
-const KEYWORDS: [&str; 33] = ["match", "try", "catch", "fn", "let", "var", "const", "if", "else", "while", "return", "print", "println",
+const KEYWORDS: [&str; 34] = ["enum", "match", "try", "catch", "fn", "let", "var", "const", "if", "else", "while", "return", "print", "println",
     "true", "false", "nextline", "int", "double", "float", "bool", "string", "char", "list", "import", "table", "for", "in", "loop", "break", "continue", "struct", "dict", "design"];
 
 type Res<T> = Result<T, Diag>;
 
-struct Parser { t: Vec<Token>, i: usize, depth: usize, errs: Vec<Diag>, tables: bool, dates: bool, times: bool, maths: bool, randoms: bool, methods: Vec<Func>,
+struct Parser { t: Vec<Token>, i: usize, depth: usize, errs: Vec<Diag>, tables: bool, dates: bool, times: bool, maths: bool, randoms: bool, methods: Vec<Func>, enums: Vec<(String, Vec<String>)>, libs: Vec<String>,
     structs: Vec<(String, Vec<(String, Base)>)>, designs: Vec<(String, [String; 6])> }
 
 impl Parser {
@@ -197,6 +198,7 @@ impl Parser {
         let pos = self.pos();
         match self.next() {
             Tok::Ident(s) if base_of(&s).is_some() => Ok(base_of(&s).unwrap()),
+            Tok::Ident(s) if self.enums.iter().any(|x| x.0 == s) => Ok(Base::Enum(self.enums.iter().position(|x| x.0 == s).unwrap())),
             Tok::Ident(s) if self.structs.iter().any(|x| x.0 == s) => Ok(Base::Struct(self.structs.iter().position(|x| x.0 == s).unwrap())),
             _ => self.fail(pos, "expected a type", "use int, double, float, bool, string or char"),
         }
@@ -207,6 +209,7 @@ impl Parser {
         let pos = self.pos();
         let b = if self.eat("any") { Base::Any } else {
             match self.base() {
+                Ok(Base::Enum(_)) => return self.fail(pos, "lists of enums are not supported yet", "use a list<string>"),
                 Ok(b) => b,
                 Err(_) => return self.fail(pos, "unknown list type", "use int, double, float, bool, string, char, or any for mixed values"),
             }
@@ -239,10 +242,13 @@ impl Parser {
                     Tok::Ident(n) if n == "horntime" => { self.times = true; Ok(()) }
                     Tok::Ident(n) if n == "hornmath" => { self.maths = true; Ok(()) }
                     Tok::Ident(n) if n == "hornrandom" => { self.randoms = true; Ok(()) }
-                    _ => self.fail(at, "unknown library", "the libraries are horntables, horndate, horntime, hornmath and hornrandom"),
+                    Tok::Ident(n) if ["hornjson", "hornweb", "horngame"].contains(&n.as_str()) => { self.libs.push(n[4..].to_string()); Ok(()) }
+                    _ => self.fail(at, "unknown library", "the libraries are horntables, horndate, horntime, hornmath, hornrandom, hornjson, hornweb and horngame"),
                 }
             } else if self.eat("struct") {
                 self.struct_def()
+            } else if self.eat("enum") {
+                self.enum_def()
             } else if self.eat("design") {
                 self.design_def()
             } else if self.eat("fn") {
@@ -290,6 +296,23 @@ impl Parser {
         }
         if fields.is_empty() { return self.fail(pos, "a struct needs at least one field", "for example  string name"); }
         self.structs[index].1 = fields;
+        Ok(())
+    }
+
+    fn enum_def(&mut self) -> Res<()> {
+        let pos = self.pos();
+        let name = self.name()?;
+        let index = self.enums.iter().position(|x| x.0 == name).unwrap_or(0);
+        if !self.enums[index].1.is_empty() { return self.fail(pos, format!("enum '{name}' is defined twice"), "use another name"); }
+        self.expect("{")?;
+        while !self.eat("}") {
+            if self.eat(",") || self.eat(";") { continue; }
+            let at = self.pos();
+            let value = self.name()?;
+            if self.enums[index].1.contains(&value) { return self.fail(at, format!("'{value}' is repeated"), "remove one"); }
+            self.enums[index].1.push(value);
+        }
+        if self.enums[index].1.is_empty() { return self.fail(pos, "an enum needs at least one value", "for example  Red, Green"); }
         Ok(())
     }
 
@@ -422,7 +445,7 @@ impl Parser {
                 return self.decl(mode, ty, false, pos);
             }
         }
-        if matches!(self.peek(), Tok::Ident(w) if self.structs.iter().any(|x| &x.0 == w))
+        if matches!(self.peek(), Tok::Ident(w) if self.structs.iter().any(|x| &x.0 == w) || self.enums.iter().any(|x| &x.0 == w))
             && self.t.get(self.i + 1).is_some_and(|t| matches!(t.tok, Tok::Ident(_))) {
             let b = self.base()?;
             return self.decl(Mode::Typed, Some(b), false, pos);
@@ -484,6 +507,13 @@ impl Parser {
                 return self.fail(action_pos, format!("lists have no action '{action}'"), "use add, remove, replace, ls, rs, sort, reverse or clear");
             }
             self.expect("[")?;
+            if action == "sort" && !self.is("]") {
+                let mut field = self.name()?;
+                let mut desc = self.eat(",") && self.name()? == "desc";
+                if field == "desc" { field.clear(); desc = true; }
+                self.expect("]")?;
+                return Ok(Stmt::SortBy(target, field, desc, action_pos));
+            }
             let whole = ["sort", "reverse", "clear"].contains(&action.as_str());
             let index = if whole { Expr { pos: action_pos, kind: Kind::Int(0) } } else { self.expr(0)? };
             self.expect("]")?;
@@ -570,7 +600,10 @@ impl Parser {
         if matches!(&target.kind, Kind::Field(t, _) if matches!(&t.kind, Kind::Var(v) if v == "random")) {
             return Ok(Stmt::Print(target, true, vec![]));
         }
-        if let Kind::Call(name, _) = &target.kind {
+        if let Kind::Call(name, args) = &target.kind {
+            if name.starts_with('.') && matches!(args.first(), Some(Expr { kind: Kind::Var(v), .. }) if ["game", "web", "json", "random", "file"].contains(&v.as_str())) {
+                return Ok(Stmt::Call(target));
+            }
             if name == ".write" || name == ".append" { return Ok(Stmt::Call(target)); }
             if let Some(method) = name.strip_prefix('.').filter(|m| TEXT_METHODS.contains(m) || ["add", "remove", "replace", "ls", "rs", "sort", "clear"].contains(m)) {
                 if ["add", "remove", "replace", "ls", "rs", "sort", "clear"].contains(&method) {
@@ -671,12 +704,39 @@ impl Parser {
         r
     }
 
+    // "Hello {name}" : a { followed by a letter starts a value. Write \{ for a plain brace.
+    fn text(&mut self, s: &str, pos: Pos) -> Res<Expr> {
+        let chars: Vec<char> = s.chars().collect();
+        let (mut parts, mut plain, mut i) = (vec![], String::new(), 0);
+        let literal = |t: &str| Expr { pos, kind: Kind::Str(t.replace('\u{1}', "{")) };
+        while i < chars.len() {
+            let close = chars[i..].iter().position(|c| *c == '}').map(|n| i + n);
+            let starts = chars.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_');
+            let (true, true, Some(end)) = (chars[i] == '{', starts, close) else { plain.push(chars[i]); i += 1; continue };
+            let inner: String = chars[i + 1..end].iter().collect();
+            let mut errs = vec![];
+            let mut tokens = lex(&inner, &mut errs);
+            for t in &mut tokens { t.pos = pos; }
+            let mut sub = Parser { t: tokens, i: 0, depth: self.depth, errs: vec![], tables: false, dates: false, times: false, maths: false, randoms: false,
+                structs: self.structs.clone(), designs: vec![], methods: vec![], enums: self.enums.clone(), libs: vec![] };
+            let value = sub.expr(0)?;
+            if !errs.is_empty() || *sub.peek() != Tok::Eof { return self.fail(pos, format!("cannot read {{{inner}}} inside the text"), "put one value between the braces, or write \\{ for a plain brace"); }
+            if !plain.is_empty() { parts.push(literal(&plain)); plain.clear(); }
+            parts.push(Expr { pos, kind: Kind::Call("{str}".into(), vec![value]) });
+            i = end + 1;
+        }
+        if !plain.is_empty() || parts.is_empty() { parts.push(literal(&plain)); }
+        let mut all = parts.remove(0);
+        for part in parts { all = Expr { pos, kind: Kind::Binary("+", Box::new(all), Box::new(part)) }; }
+        Ok(all)
+    }
+
     fn primary(&mut self) -> Res<Expr> {
         let pos = self.pos();
         let kind = match self.next() {
             Tok::Int(n) => Kind::Int(n),
             Tok::Num(n) => Kind::Num(n),
-            Tok::Str(s) => Kind::Str(s),
+            Tok::Str(s) => return self.text(&s, pos),
             Tok::Char(c) => Kind::Char(c),
             Tok::Sym(op @ ("-" | "!")) => Kind::Unary(op, Box::new(self.unary()?)),
             Tok::Sym("(") => { let e = self.expr(0)?; self.expect(")")?; return Ok(e); }
@@ -1056,6 +1116,12 @@ static arr_int *range_list(long long a, long long b, int line) {
     for (long long v = a; a <= b ? v <= b : v >= b; v += a <= b ? 1 : -1) arr_int_add(l, l->len, v, line);
     return l;
 }
+static const char *str_slice(const char *s, long long a, long long b, int line) {
+    long long n = (long long)strlen(s);
+    if (b < a) return "";
+    if (a < 0 || b >= n) stop("slice is outside the text", line);
+    char *r = room(b - a + 2, 1); memcpy(r, s + a, (size_t)(b - a + 1)); r[b - a + 1] = 0; return r;
+}
 static void split_into(arr_string *l, const char *text) {
     while (*text) {
         const char *end = strchr(text, ',');
@@ -1079,6 +1145,7 @@ fn kind_name(b: Base) -> String { match b { Base::Struct(i) => format!("s{i}"), 
 fn ctype(t: Ty) -> String {
     if t.dict || t.base == Base::Table { return "map *".into(); }
     if let (Base::Struct(i), false) = (t.base, t.array) { return format!("struct s{i}"); }
+    if let (Base::Enum(_), false) = (t.base, t.array) { return "long long".into(); }
     let n = match t.base { Base::Int => "long long", Base::Double => "double", Base::Float => "float", Base::Bool => "bool",
         Base::Str => "const char *", Base::Char => "char", Base::Any => "any", _ => "void" };
     if t.array { format!("arr_{}{}", kind_name(t.base), if t.list { " *" } else { "" }) } else { n.into() }
@@ -1089,6 +1156,8 @@ fn dot(t: Ty) -> &'static str { if t.list { "->" } else { "." } }
 fn cstr(s: &str) -> String {
     format!("\"{}\"", s.bytes().map(|b| format!("\\{:03o}", b)).collect::<String>())
 }
+
+fn owner_of(args: &[Expr]) -> &str { match args.first() { Some(Expr { kind: Kind::Var(v), .. }) => v.as_str(), _ => "" } }
 
 fn special(t: Ty) -> bool { t.dict || t.base == Base::Table || matches!(t.base, Base::Struct(_)) }
 
@@ -1135,6 +1204,8 @@ struct Gen {
     times: bool,
     maths: bool,
     randoms: bool,
+    libs: Vec<String>,
+    enums: Vec<(String, Vec<String>)>,
     defaults: HashMap<String, Vec<Expr>>,
     structs: Vec<(String, Vec<(String, Base)>)>,
     designs: Vec<(String, [String; 6])>,
@@ -1186,6 +1257,7 @@ impl Gen {
         if want == one(Base::Any) && !got.array && got.base != Base::Void && !special(got) {
             return match got.base {
                 Base::Any | Base::Unknown => code,
+                Base::Enum(i) => self.temp(want, format!("any_string(enum_{i}({code}))")).0,
                 b => { let n = show(one(b)); self.temp(want, format!("any_{n}({code})")).0 }
             };
         }
@@ -1217,9 +1289,32 @@ impl Gen {
             Kind::Field(target, field) if matches!(&target.kind, Kind::Var(v) if (v == "math" || v == "random") && !self.scopes.iter().any(|s| s.contains_key(v))) => {
                 self.library(&format!(".{field}"), &[(**target).clone()], e.pos).unwrap_or(bad)
             }
+            Kind::Field(target, value) if matches!(&target.kind, Kind::Var(v) if self.enums.iter().any(|x| &x.0 == v)) => {
+                let Kind::Var(name) = &target.kind else { return bad };
+                let i = self.enums.iter().position(|x| &x.0 == name).unwrap_or(0);
+                match self.enums[i].1.iter().position(|x| x == value) {
+                    Some(n) => (format!("{n}LL"), one(Base::Enum(i))),
+                    None => { let all = self.enums[i].1.join(", "); self.error(e.pos, format!("enum '{name}' has no value '{value}'"), format!("its values are: {all}")); bad }
+                }
+            }
             Kind::Field(..) => match self.place(e) { Some((c, t)) => self.temp(t, c), None => bad },
             Kind::Index(array, index) => {
                 let (a, at) = self.expr(array);
+                if let Kind::Call(f, ends) = &index.kind {
+                    if f == "..." {
+                        let from = self.value(&ends[0], one(Base::Int));
+                        let to = self.value(&ends[1], one(Base::Int));
+                        if at == one(Base::Str) { return self.temp(at, format!("str_slice({a}, {from}, {to}, {})", e.pos.line)); }
+                        if !at.array { if at != UNKNOWN { self.error(e.pos, format!("cannot slice {}", show(at)), "use a list, array or string"); } return bad; }
+                        let ty = Ty { base: at.base, array: true, list: true, dict: false };
+                        let k = kind_name(at.base);
+                        let out = self.temp(ty, format!("room(1, sizeof(arr_{k}))"));
+                        let (o, d, i) = (out.0.clone(), dot(at), format!("i{}", self.fresh()));
+                        let line = e.pos.line;
+                        self.out += &format!("*{o} = (arr_{k}){{NULL, 0, 0}};\nfor (long long {i} = {from}; {i} <= {to}; {i}++) arr_{k}_add({o}, {o}->len, {a}{d}d[at({i}, {a}{d}len, {line})], {line});\n");
+                        return out;
+                    }
+                }
                 if at.dict || at.base == Base::Table {
                     let key = self.value(index, one(Base::Str));
                     let get = format!("map_get({a}, {key}, {})", e.pos.line);
@@ -1478,6 +1573,7 @@ impl Gen {
     }
 
     fn builtin(&mut self, name: &str, args: &[Expr], pos: Pos) -> Option<(String, Ty)> {
+        let name = if name == "{str}" { "str" } else { name };
         let count = match name { "str" | "int" | "double" | "abs" | "sqrt" | "round" => 1, "min" | "max" | "pow" | "random" => 2, _ => return None };
         let bad = Some(("0".to_string(), UNKNOWN));
         if args.len() != count { self.error(pos, format!("'{name}' takes {count} value(s)"), "check the brackets"); return bad; }
@@ -1485,6 +1581,8 @@ impl Gen {
         if values.iter().any(|v| v.1 == UNKNOWN) { return bad; }
         let (x, t) = values[0].clone();
         let single = values.iter().all(|v| !v.1.array && !special(v.1));
+        if name == "str" { if let Base::Enum(i) = t.base { return Some(self.temp(one(Base::Str), format!("enum_{i}({x})"))); } }
+        let (x, t) = if (name == "int" || name == "double") && t == one(Base::Any) { let v = self.temp(one(Base::Str), format!("text_of({x})")); (v.0, v.1) } else { (x, t) };
         let numbers = single && values.iter().all(|v| numeric(v.1.base));
         let ok = match name { "str" => single && t.base != Base::Void, "int" | "double" => single && (numeric(t.base) || t.base == Base::Str), _ => numbers };
         if !ok { self.error(pos, format!("'{name}' cannot use this value"), "check the type you are passing"); return bad; }
@@ -1513,6 +1611,51 @@ impl Gen {
     fn library(&mut self, name: &str, args: &[Expr], pos: Pos) -> Option<(String, Ty)> {
         let bad = Some(("0".to_string(), UNKNOWN));
         let date = matches!(args.first(), Some(Expr { kind: Kind::Var(v), .. }) if v == "date") && !self.scopes.iter().any(|s| s.contains_key("date"));
+        if name.starts_with('.') && matches!(owner_of(args), "json" | "web" | "game") && !self.scopes.iter().any(|s| s.contains_key(owner_of(args))) {
+            let lib = owner_of(args);
+            if !self.libs.iter().any(|x| x == lib) { self.error(pos, format!("'{lib}' needs the horn{lib} library"), format!("add  import horn{lib}  at the top of the file")); return bad; }
+            let given = &args[1..];
+            if lib == "json" && name == ".write" && given.len() == 1 {
+                let (v, t) = self.expr(&given[0]);
+                if t == UNKNOWN { return bad; }
+                let o = format!("o{}", self.fresh());
+                self.out += &format!("sb {o} = {{0}};\n");
+                let item = |b: Base, v: String| match b { Base::Struct(j) => format!("json_s{j}(&{o}, {v});\n"), Base::Any => format!("json_any(&{o}, {v});\n"), Base::Enum(j) => format!("json_any(&{o}, any_string(enum_{j}({v})));\n"), b => format!("json_any(&{o}, any_{}({v}));\n", show(one(b))) };
+                if t.dict || t.base == Base::Table { self.out += &format!("json_map(&{o}, {v});\n"); }
+                else if t.array { let d = dot(t); self.out += &format!("sb_add(&{o}, \"[\");\nfor (long long i = 0; i < {v}{d}len; i++) {{ if (i) sb_add(&{o}, \",\");\n{}}}\nsb_add(&{o}, \"]\");\n", item(t.base, format!("{v}{d}d[i]"))); }
+                else { self.out += &item(t.base, v); }
+                return Some(self.temp(one(Base::Str), format!("{o}.s ? {o}.s : \"\"")));
+            }
+            let words = Ty { base: Base::Str, array: true, list: true, dict: false };
+            let map = Ty { base: Base::Any, array: false, list: false, dict: true };
+            let (params, ret, code): (&[Base], Ty, &str) = match (lib, &name[1..]) {
+                ("json", "read") => (&[Base::Str], map, "json_read"),
+                ("json", "items") => (&[Base::Str], words, "json_list"),
+                ("web", "get") => (&[Base::Str], one(Base::Str), "web_get"),
+                ("web", "download") => (&[Base::Str, Base::Str], one(Base::Void), "web_download"),
+                ("game", "clear") => (&[], one(Base::Void), "game_clear"),
+                ("game", "key") => (&[], one(Base::Str), "game_key"),
+                ("game", "key_now") => (&[], one(Base::Str), "game_key_now"),
+                ("game", "move") => (&[Base::Int, Base::Int], one(Base::Void), "game_move"),
+                ("game", "hide_cursor") => (&[], one(Base::Void), "game_hide_cursor"),
+                ("game", "show_cursor") => (&[], one(Base::Void), "game_show_cursor"),
+                _ => { self.error(pos, format!("horn{lib} has no '{}'", &name[1..]), "see the guide for the list"); return bad; }
+            };
+            if given.len() != params.len() { self.error(pos, format!("this needs {} value(s)", params.len()), "check the brackets"); return bad; }
+            let mut values: Vec<String> = given.iter().zip(params).map(|(a, b)| self.value(a, one(*b))).collect();
+            values.push(pos.line.to_string());
+            let call = format!("{code}({})", values.join(", "));
+            if ret.base == Base::Void { self.out += &format!("{call};\n"); return Some((String::new(), ret)); }
+            return Some(self.temp(ret, call));
+        }
+        if name.starts_with('.') && date && matches!(name, ".iso" | ".days_between" | ".add_days" | ".days_until" | ".age" | ".birthday") {
+            if !self.dates { self.error(pos, "dates need the horndate library", "add  import horndate  at the top of the file"); return bad; }
+            let (params, ret): (&[Base], Base) = match name { ".iso" => (&[], Base::Str), ".days_between" => (&[Base::Str, Base::Str], Base::Int), ".add_days" => (&[Base::Str, Base::Int], Base::Str), _ => (&[Base::Str], Base::Int) };
+            if args.len() != params.len() + 1 { self.error(pos, format!("this needs {} value(s)", params.len()), "dates are written \"YYYY-MM-DD\""); return bad; }
+            let mut values: Vec<String> = args[1..].iter().zip(params).map(|(a, b)| self.value(a, one(*b))).collect();
+            values.push(pos.line.to_string());
+            return Some(self.temp(one(ret), format!("date_{}({})", &name[1..], values.join(", "))));
+        }
         if name.starts_with('.') && date {
             if !self.dates { self.error(pos, "dates need the horndate library", "add  import horndate  at the top of the file"); return bad; }
             let (function, wanted) = match name { ".today" => ("date_today", 1), ".time" => ("date_time", 1), ".day" => ("date_day", 1), ".format" => ("date_format", 2),
@@ -1635,7 +1778,7 @@ impl Gen {
             let (v, t) = self.expr(d.value.as_ref().unwrap());
             ty = t;
             self.out += &format!("{} {c} = {v};\n", ctype(ty));
-        } else if d.list && matches!(&d.value, Some(Expr { kind: Kind::Call(..), .. })) {
+        } else if d.list && matches!(&d.value, Some(Expr { kind: Kind::Call(..) | Kind::Index(..), .. })) {
             let v = self.value(d.value.as_ref().unwrap(), ty);
             self.out += &format!("{} {c} = {v};\n", ctype(ty));
         } else if d.array {
@@ -1725,9 +1868,25 @@ impl Gen {
 
     fn stmt(&mut self, s: &Stmt) {
         match s {
+            Stmt::SortBy(target, field, desc, pos) => {
+                let Kind::Var(name) = &target.kind else { return };
+                let Some((c, t, mode)) = self.lookup(name, target.pos) else { return };
+                if !t.list { self.error(*pos, "only a list can be sorted", "declare it as list<type>"); return; }
+                if mode == Mode::Let || mode == Mode::Const { self.error(*pos, format!("'{name}' cannot be changed"), "declare it as list<type>"); }
+                let k = kind_name(t.base);
+                if field.is_empty() {
+                    if matches!(t.base, Base::Struct(_)) { self.error(*pos, "say which field to sort by", format!("for example  {name}.sort[marks]")); return; }
+                    self.out += &format!("arr_{k}_sort({c}, 0, {});\n", pos.line);
+                } else {
+                    let Base::Struct(i) = t.base else { self.error(*pos, "only a list of structs is sorted by a field", format!("write  {name}.sort[]")); return; };
+                    if !self.structs[i].1.iter().any(|f| &f.0 == field && !matches!(f.1, Base::Struct(_))) { self.error(*pos, format!("cannot sort by '{field}'"), "use a number or text field of the struct"); return; }
+                    self.out += &format!("if ({c}->len) qsort({c}->d, (size_t){c}->len, sizeof *{c}->d, by_s{i}_{field});\n");
+                }
+                if *desc { self.out += &format!("arr_{k}_reverse({c}, 0, {});\n", pos.line); }
+            }
             Stmt::Match(value, arms, other) => {
                 let (v, t) = self.expr(value);
-                if t.array || t.dict || !matches!(t.base, Base::Int | Base::Str | Base::Char | Base::Bool) {
+                if t.array || t.dict || !matches!(t.base, Base::Int | Base::Str | Base::Char | Base::Bool | Base::Enum(_)) {
                     if t != UNKNOWN { self.error(value.pos, format!("cannot match on {}", show(t)), "match an int, string, char or bool"); }
                     return;
                 }
@@ -1957,6 +2116,7 @@ impl Gen {
                     Base::Char => format!("printf(\"{}\", {v});\n", if quoted { "'%c'" } else { "%c" }),
                     Base::Any => format!("print_any({v}, {quoted});\n"),
                     Base::Struct(i) => format!("print_s{i}({v});\n"),
+                    Base::Enum(i) => format!("fputs(enum_{i}({v}), stdout);\n"),
                     _ => String::new(),
                 };
                 if t.array {
@@ -2014,6 +2174,9 @@ impl Gen {
         if self.dates { self.out += DATE_RUNTIME; }
         if self.times { self.out += TIME_RUNTIME; }
         if self.maths { self.out += MATH_RUNTIME; }
+        for (lib, code) in [("json", JSON_RUNTIME), ("web", WEB_RUNTIME), ("game", GAME_RUNTIME)] {
+            if self.libs.iter().any(|x| x == lib) { self.out += code; }
+        }
         for f in funcs {
             self.defaults.insert(f.name.clone(), f.params.iter().filter_map(|p| p.3.clone()).collect());
             let params = f.params.iter().map(|p| p.1).collect();
@@ -2029,15 +2192,32 @@ impl Gen {
         if funcs.iter().any(|f| self.structs.iter().any(|x| x.0 == f.name)) {
             self.error(Pos { line: 1, col: 1, file: 0 }, "a function and a struct have the same name", "rename one of them");
         }
+        for (i, (_, values)) in self.enums.clone().iter().enumerate() {
+            let names: Vec<String> = values.iter().map(|v| format!("\"{v}\"")).collect();
+            self.out += &format!("static const char *enum_{i}(long long v) {{ static const char *names[] = {{{}}}; return names[v]; }}\n", names.join(", "));
+        }
         for (i, (name, fields)) in self.structs.clone().iter().enumerate() {
             let body: String = fields.iter().map(|(f, b)| format!("{} f_{f};\n", ctype(one(*b)))).collect();
             let mut print = format!("static void print_s{i}(struct s{i} x) {{\nfputs(\"{name}{{\", stdout);\n");
             for (k, (f, b)) in fields.iter().enumerate() {
                 print += &format!("fputs(\"{}{f}: \", stdout);\n", if k > 0 { ", " } else { "" });
-                print += &match b { Base::Struct(j) => format!("print_s{j}(x.f_{f});\n"), b => format!("print_any(any_{}(x.f_{f}), false);\n", show(one(*b))) };
+                print += &match b { Base::Enum(j) => format!("fputs(enum_{j}(x.f_{f}), stdout);\n"), Base::Struct(j) => format!("print_s{j}(x.f_{f});\n"), b => format!("print_any(any_{}(x.f_{f}), false);\n", show(one(*b))) };
             }
             self.out += &format!("struct s{i} {{\n{body}}};\n{print}putchar('}}');\n}}\n");
             self.out += &format!("ARRAY(arr_s{i}, struct s{i})\nstatic int cmp_s{i}(const void *a, const void *b) {{ return 0; }}\nLIST(arr_s{i}, struct s{i}, cmp_s{i}, NEVER)\n");
+            for (f, b) in fields.iter() {
+                let (x, y) = (format!("((const struct s{i} *)a)->f_{f}"), format!("((const struct s{i} *)b)->f_{f}"));
+                let order = match b { Base::Struct(_) => continue, Base::Str => format!("strcmp({x}, {y})"), _ => format!("({x} > {y}) - ({x} < {y})") };
+                self.out += &format!("static int by_s{i}_{f}(const void *a, const void *b) {{ return {order}; }}\n");
+            }
+            if self.libs.iter().any(|x| x == "json") {
+                let mut code = format!("static void json_s{i}(sb *o, struct s{i} x) {{\nsb_add(o, \"{{\");\n");
+                for (k, (f, b)) in fields.iter().enumerate() {
+                    code += &format!("sb_add(o, \"{}\\\"{f}\\\":\");\n", if k > 0 { "," } else { "" });
+                    code += &match b { Base::Struct(j) => format!("json_s{j}(o, x.f_{f});\n"), Base::Enum(j) => format!("json_any(o, any_string(enum_{j}(x.f_{f})));\n"), b => format!("json_any(o, any_{}(x.f_{f}));\n", show(one(*b))) };
+                }
+                self.out += &format!("{code}sb_add(o, \"}}\");\n}}\n");
+            }
         }
         // global constants: declare first, fill in at start-up
         self.scopes = vec![HashMap::new()];
@@ -2642,6 +2822,47 @@ static const char *date_today(const char *c, int line) {
     return date_format(c, style == 1 ? "MM/DD/YYYY" : style == 2 ? "YYYY-MM-DD" : "DD-MM-YYYY", line);
 }
 static const char *date_time(const char *c, int line) { return date_format(c, "hh:mm:ss", line); }
+static long day_number(int y, int m, int d) {
+    y -= m <= 2;
+    long era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;
+    long doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+static void read_date(const char *s, int *y, int *m, int *d, int line) {
+    static const int len[] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    char extra;
+    if (sscanf(s, "%d-%d-%d%c", y, m, d, &extra) != 3 || *y < 1 || *y > 9999 || *m < 1 || *m > 12 || *d < 1 || *d > len[*m - 1]
+        || (*m == 2 && *d == 29 && !((*y % 4 == 0 && *y % 100) || *y % 400 == 0))) stop("write dates as YYYY-MM-DD", line);
+}
+static struct tm here(void) { time_t now = time(NULL); return *localtime(&now); }
+static long today_number(void) { struct tm t = here(); return day_number(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday); }
+static long long date_days_between(const char *a, const char *b, int line) {
+    int y, m, d, y2, m2, d2; read_date(a, &y, &m, &d, line); read_date(b, &y2, &m2, &d2, line);
+    return day_number(y2, m2, d2) - day_number(y, m, d);
+}
+static long long date_days_until(const char *a, int line) { int y, m, d; read_date(a, &y, &m, &d, line); return day_number(y, m, d) - today_number(); }
+static long long date_birthday(const char *a, int line) {
+    int y, m, d; read_date(a, &y, &m, &d, line);
+    int year = here().tm_year + 1900;
+    long next = day_number(year, m, d);
+    if (next < today_number()) next = day_number(year + 1, m, d);
+    return next - today_number();
+}
+static long long date_age(const char *a, int line) {
+    int y, m, d; read_date(a, &y, &m, &d, line);
+    struct tm t = here();
+    return t.tm_year + 1900 - y - (t.tm_mon + 1 < m || (t.tm_mon + 1 == m && t.tm_mday < d));
+}
+static const char *date_iso(int line) { struct tm t = here(); char *s = room(32, 1); snprintf(s, 32, "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday); return s; }
+static const char *date_add_days(const char *a, long long add, int line) {
+    int y, m, d; read_date(a, &y, &m, &d, line);
+    if (add > 4000000 || add < -4000000) stop("too many days", line);
+    long z = day_number(y, m, d) + (long)add + 719468;
+    long era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097;
+    long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    long mp = (5 * doy + 2) / 153, day = doy - (153 * mp + 2) / 5 + 1, month = mp < 10 ? mp + 3 : mp - 9;
+    char *s = room(32, 1); snprintf(s, 32, "%04ld-%02ld-%02ld", yoe + era * 400 + (month <= 2), month, day); return s;
+}
 static const char *date_day(const char *c, int line) {
     static const char *days[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
     return days[local_in(c, NULL, line).tm_wday];
@@ -2673,6 +2894,180 @@ static bool is_prime(long long n) { if (n < 2) return false; for (long long i = 
 static long long gcd(long long a, long long b) { while (b) { long long t = a % b; a = b; b = t; } return a < 0 ? -a : a; }
 static long long lcm(long long a, long long b) { long long g = gcd(a, b); if (!g) return 0; long long r = a / g * b; return r < 0 ? -r : r; }
 static double round_to(double x, long long places) { double f = pow(10, (double)places), y = x * f; return (y < 0 ? ceil(y - 0.5) : floor(y + 0.5)) / f; }
+"##;
+
+const JSON_RUNTIME: &str = r##"typedef struct { char *s; size_t n, cap; } sb;
+static void sb_put(sb *o, const char *t, size_t len) {
+    if (o->n + len + 1 > o->cap) { o->cap = (o->n + len) * 2 + 32; o->s = realloc(o->s, o->cap); if (!o->s) stop("out of memory", 0); }
+    memcpy(o->s + o->n, t, len); o->n += len; o->s[o->n] = 0;
+}
+static void sb_add(sb *o, const char *t) { sb_put(o, t, strlen(t)); }
+static void json_text(sb *o, const char *s) {
+    sb_add(o, "\"");
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s; char esc[8];
+        if (c == '"' || c == '\\') { sb_add(o, "\\"); sb_put(o, s, 1); }
+        else if (c == '\n') sb_add(o, "\\n");
+        else if (c < 32) { snprintf(esc, sizeof esc, "\\u%04x", c); sb_add(o, esc); }
+        else sb_put(o, s, 1);
+    }
+    sb_add(o, "\"");
+}
+static const char *text_of(any a);
+static void json_any(sb *o, any a) {
+    if (a.k == 's') json_text(o, a.s);
+    else if (a.k == 'c') { char c[2] = {(char)a.i, 0}; json_text(o, c); }
+    else sb_add(o, text_of(a));
+}
+static void js_space(const char **p) { while (**p == ' ' || **p == '\n' || **p == '\t' || **p == '\r') (*p)++; }
+static void js_bad(int line) { stop("this is not valid JSON", line); }
+static void js_need(const char **p, char c, int line) { js_space(p); if (**p != c) js_bad(line); (*p)++; }
+static const char *js_string(const char **p, int line) {
+    sb o = {0}; js_need(p, '"', line); sb_put(&o, "", 0);
+    while (**p && **p != '"') {
+        char c = *(*p)++;
+        if (c == '\\') {
+            c = *(*p)++;
+            if (c == 'n') c = '\n'; else if (c == 't') c = '\t'; else if (c == 'r') c = '\r'; else if (c == 'b') c = '\b'; else if (c == 'f') c = '\f';
+            else if (c == 'u') {
+                unsigned u = 0;
+                for (int i = 0; i < 4; i++) { char h = *(*p)++; int v = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1; if (v < 0) js_bad(line); u = u * 16 + v; }
+                char b[3]; int n = 0;
+                if (u < 128) b[n++] = (char)u; else if (u < 2048) { b[n++] = (char)(192 | u >> 6); b[n++] = (char)(128 | (u & 63)); }
+                else { b[n++] = (char)(224 | u >> 12); b[n++] = (char)(128 | ((u >> 6) & 63)); b[n++] = (char)(128 | (u & 63)); }
+                sb_put(&o, b, n); continue;
+            } else if (c != '"' && c != '\\' && c != '/') js_bad(line);
+        }
+        sb_put(&o, &c, 1);
+    }
+    js_need(p, '"', line);
+    return o.s;
+}
+/* nested objects and lists are kept as JSON text */
+static any js_value(const char **p, int line) {
+    js_space(p);
+    const char *s = *p;
+    if (*s == '"') return any_string(js_string(p, line));
+    if (*s == '{' || *s == '[') {
+        int depth = 0, quoted = 0;
+        for (; **p; (*p)++) {
+            char c = **p;
+            if (quoted) { if (c == '\\' && (*p)[1]) (*p)++; else if (c == '"') quoted = 0; continue; }
+            if (c == '"') quoted = 1; else if (c == '{' || c == '[') depth++; else if ((c == '}' || c == ']') && !--depth) break;
+        }
+        if (!**p) js_bad(line);
+        (*p)++;
+        sb o = {0}; sb_put(&o, s, (size_t)(*p - s)); return any_string(o.s);
+    }
+    if (!strncmp(s, "true", 4)) { *p += 4; return any_bool(true); }
+    if (!strncmp(s, "false", 5)) { *p += 5; return any_bool(false); }
+    if (!strncmp(s, "null", 4)) { *p += 4; return any_string(""); }
+    char *end; double d = strtod(s, &end);
+    if (end == s) js_bad(line);
+    *p = end;
+    for (const char *q = s; q < end; q++) if (*q == '.' || *q == 'e' || *q == 'E') return any_double(d);
+    return any_int(strtoll(s, NULL, 10));
+}
+static void json_map(sb *o, map *m) {
+    sb_add(o, "{");
+    for (long long i = 0; i < m->n; i++) { if (i) sb_add(o, ","); json_text(o, m->k[i]); sb_add(o, ":"); json_any(o, m->v[i]); }
+    sb_add(o, "}");
+}
+static map *json_read(const char *text, int line) {
+    const char *p = text; map *m = map_new(); js_need(&p, '{', line); js_space(&p);
+    if (*p != '}') for (;;) {
+        const char *k = js_string(&p, line); js_need(&p, ':', line); map_set(m, k, js_value(&p, line)); js_space(&p);
+        if (*p != ',') break;
+        p++; js_space(&p);
+    }
+    js_need(&p, '}', line); js_space(&p); if (*p) js_bad(line);
+    return m;
+}
+static arr_string *json_list(const char *text, int line) {
+    const char *p = text; arr_string *l = room(1, sizeof *l); l->d = NULL; l->len = l->cap = 0;
+    js_need(&p, '[', line); js_space(&p);
+    if (*p != ']') for (;;) {
+        any v = js_value(&p, line); arr_string_add(l, l->len, text_of(v), line); js_space(&p);
+        if (*p != ',') break;
+        p++;
+    }
+    js_need(&p, ']', line); js_space(&p); if (*p) js_bad(line);
+    return l;
+}
+"##;
+const WEB_RUNTIME: &str = r##"#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#include <sys/wait.h>
+#endif
+static void web_fetch_to(const char *url, const char *path, int line) {
+    if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) stop("a web address starts with http:// or https://", line);
+    for (const char *p = url; *p; p++) if ((unsigned char)*p <= 32 || *p == '"') stop("the web address has a space or quote in it", line);
+    int status = -1;
+#ifdef _WIN32
+    char *out = room((long long)strlen(path) + 3, 1); sprintf(out, "\"%s\"", path);
+    const char *args[] = {"curl", "-sS", "-f", "-L", "-g", "--max-time", "30", "-o", out, url, NULL};
+    status = (int)_spawnvp(_P_WAIT, "curl", (void *)args);
+#else
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) { execlp("curl", "curl", "-sS", "-f", "-L", "-g", "--max-time", "30", "-o", path, url, (char *)NULL); _exit(127); }
+    if (pid > 0) { int w; if (waitpid(pid, &w, 0) == pid && WIFEXITED(w)) status = WEXITSTATUS(w); }
+#endif
+    if (status != 0) stop("could not download (check the address and your internet)", line);
+}
+static void web_download(const char *url, const char *path, int line) { web_fetch_to(url, path, line); }
+static const char *web_get(const char *url, int line) {
+    static int count = 0; char path[64]; snprintf(path, sizeof path, ".horn_web_%d_%d.tmp", (int)time(NULL), ++count);
+    web_fetch_to(url, path, line);
+    const char *s = file_read(path, line); remove(path); return s;
+}
+"##;
+const GAME_RUNTIME: &str = r##"#ifdef _WIN32
+#include <conio.h>
+#else
+#include <termios.h>
+#include <unistd.h>
+#include <sys/select.h>
+#endif
+static const char *key_name(int c) {
+    if (c == 13 || c == 10) return "enter";
+    if (c == 27) return "esc";
+    if (c == ' ') return "space";
+    if (c == EOF) return "esc";
+    char *s = room(2, 1); s[0] = (char)c; s[1] = 0; return s;
+}
+static const char *game_read(bool wait) {
+    fflush(stdout);
+#ifdef _WIN32
+    if (!wait && !_kbhit()) return "";
+    int c = _getch();
+    if (c == 0 || c == 224) { int k = _getch(); return k == 72 ? "up" : k == 80 ? "down" : k == 75 ? "left" : k == 77 ? "right" : ""; }
+    if (c == 3) exit(0);
+    return key_name(c);
+#else
+    struct termios old, raw; int tty = !tcgetattr(0, &old);
+    if (tty) { raw = old; raw.c_lflag &= ~(ICANON | ECHO); raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0; tcsetattr(0, TCSANOW, &raw); }
+    fd_set set; struct timeval t = {0, 0}; FD_ZERO(&set); FD_SET(0, &set);
+    const char *r = "";
+    if (wait || select(1, &set, NULL, NULL, &t) > 0) {
+        unsigned char b[8]; int n = (int)read(0, b, tty ? sizeof b : 1);
+        if (n <= 0) r = "esc";
+        else if (n >= 3 && b[0] == 27 && b[1] == '[') r = b[2] == 'A' ? "up" : b[2] == 'B' ? "down" : b[2] == 'C' ? "right" : b[2] == 'D' ? "left" : "";
+        else r = key_name(b[0]);
+    }
+    if (tty) tcsetattr(0, TCSANOW, &old);
+    return r;
+#endif
+}
+static const char *game_key(int line) { return game_read(true); }
+static const char *game_key_now(int line) { return game_read(false); }
+static void game_clear(int line) { fputs("\033[2J\033[H", stdout); }
+static void game_move(long long x, long long y, int line) { printf("\033[%lld;%lldH", y + 1, x + 1); }
+static void cursor_back(void) { fputs("\033[?25h", stdout); }
+static void game_hide_cursor(int line) { static bool set = false; if (!set) { atexit(cursor_back); set = true; } fputs("\033[?25l", stdout); }
+static void game_show_cursor(int line) { cursor_back(); }
 "##;
 
 // ---------------- Command line ----------------
@@ -2729,7 +3124,11 @@ fn compile(path: &str) -> Result<Option<String>, String> {
         (Tok::Ident(a), Tok::Ident(n)) if a == "struct" => Some((n.clone(), vec![])),
         _ => None,
     }).collect();
-    let mut p = Parser { t: tokens, i: 0, depth: 0, errs, tables: false, dates: false, times: false, maths: false, randoms: false, structs, designs: vec![], methods: vec![] };
+    let enums = tokens.windows(2).filter_map(|w| match (&w[0].tok, &w[1].tok) {
+        (Tok::Ident(a), Tok::Ident(n)) if a == "enum" => Some((n.clone(), vec![])),
+        _ => None,
+    }).collect();
+    let mut p = Parser { t: tokens, i: 0, depth: 0, errs, tables: false, dates: false, times: false, maths: false, randoms: false, structs, designs: vec![], methods: vec![], enums, libs: vec![] };
     let (consts, funcs) = p.program();
     let mut g = Gen::default();
     let mut errs = std::mem::take(&mut p.errs);
@@ -2739,6 +3138,8 @@ fn compile(path: &str) -> Result<Option<String>, String> {
         g.times = p.times;
         g.maths = p.maths;
         g.randoms = p.randoms;
+        g.libs = std::mem::take(&mut p.libs);
+        g.enums = std::mem::take(&mut p.enums);
         g.designs = std::mem::take(&mut p.designs);
         g.program(&consts, &funcs);
         errs = std::mem::take(&mut g.errs);

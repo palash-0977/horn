@@ -1,0 +1,20 @@
+import horndate
+import hornjson
+import hornweb
+
+fn main {
+    println(date.days_between("2026-01-01", "2026-03-01"))   // 59
+    println(date.birthday("2000-05-10"))                     // days until it
+    println(date.age("2000-05-10"))
+
+    dict<any> d = {"name": "Ram", "age": 12}
+    file.write("d.json", json.write(d))
+    dict data = json.read(file.read("d.json"))
+    println(int(data["age"]) + 1)                            // 13
+
+    try {
+        println(web.get("https://example.com"))
+    } catch err {
+        println(err)
+    }
+}

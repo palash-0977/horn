@@ -1,0 +1,38 @@
+import horngame
+import hornrandom
+
+fn main {
+    var x = 5
+    var y = 3
+    var star_x = 10
+    var star_y = 5
+    var score = 0
+    game.hide_cursor()
+
+    while score < 5 {
+        game.clear()
+        println("Score: {score}   Arrows move, q quits")
+        game.move(star_x, star_y)
+        print("*")
+        game.move(x, y)
+        print("@")
+
+        string key = game.key()
+        match key {
+            "up" { if y > 1 { y-- } }
+            "down" { if y < 10 { y++ } }
+            "left" { if x > 0 { x-- } }
+            "right" { if x < 30 { x++ } }
+            "q", "esc" { break }
+        }
+        if x == star_x && y == star_y {
+            score++
+            star_x = random.number(0, 30)
+            star_y = random.number(1, 10)
+        }
+    }
+
+    game.show_cursor()
+    game.move(0, 12)
+    println("Final score:", score)
+}
