@@ -1,4 +1,5 @@
 // The Horn compiler: source -> tokens -> tree -> checks -> C -> native program.
+mod pkg;
 use std::{collections::HashMap, env, fs, path::Path, process::Command};
 
 #[derive(Clone, Copy, Default)]
@@ -3088,12 +3089,18 @@ fn load(path: &Path, files: &mut Vec<(String, String)>, seen: &mut Vec<std::path
         if t.tok == Tok::Sym("}") { depth -= 1; }
         if depth == 0 && matches!(&t.tok, Tok::Ident(w) if w == "import") {
             if let Some(Token { tok: Tok::Str(name), pos }) = tokens.get(i + 1) {
-                let file = path.parent().unwrap_or(Path::new("")).join(name);
+                // import "colors" means an installed package; import "x.horn" means your own file
+                let here = path.parent().unwrap_or(Path::new(""));
+                let package = !name.ends_with(".horn") && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                let file = if package {
+                    let start = fs::canonicalize(if here.as_os_str().is_empty() { Path::new(".") } else { here }).unwrap_or_default();
+                    start.ancestors().map(|a| a.join("horn_packages").join(format!("{name}.horn"))).find(|f| f.exists()).unwrap_or_default()
+                } else { here.join(name) };
                 let done = fs::canonicalize(&file).is_ok_and(|f| seen.contains(&f));
                 if !done {
-                    match if name.ends_with(".horn") { load(&file, files, seen, errs) } else { None } {
+                    match if package || name.ends_with(".horn") { load(&file, files, seen, errs) } else { None } {
                         Some(mut more) => { more.pop(); imported.append(&mut more); }
-                        None => errs.push(Diag { pos: *pos, msg: format!("cannot import \"{name}\""), hint: "give a .horn file that exists, relative to this file".into() }),
+                        None => errs.push(Diag { pos: *pos, msg: format!("cannot import \"{name}\""), hint: if package { format!("install it first:  horn install {name}") } else { "give a .horn file that exists, relative to this file".into() } }),
                     }
                 }
                 i += 2;
@@ -3196,10 +3203,15 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["-v"] | ["-V"] | ["--version"] => { println!("horn {}", env!("CARGO_PKG_VERSION")); Ok(0) }
+        ["install", names @ ..] | ["add", names @ ..] => pkg::install(names),
+        ["uninstall", name] | ["remove", name] => pkg::uninstall(name),
+        ["list"] => pkg::list(),
+        ["search"] => pkg::search(""),
+        ["search", word] => pkg::search(word),
         ["build"] => build("horn_project"),
         ["build", name] => build(name),
         ["run", file] => run(file),
-        _ => Err("usage:\n  horn build [name]\n  horn run <file.horn>\n  horn --version".into()),
+        _ => Err("usage:\n  horn build [name]\n  horn run <file.horn>\n  horn --version\n  horn install <package>\n  horn uninstall <package>\n  horn list\n  horn search [word]".into()),
     };
     match result {
         Ok(code) => std::process::exit(code),
