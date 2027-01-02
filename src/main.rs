@@ -1,4 +1,5 @@
 // The Horn compiler: source -> tokens -> tree -> checks -> C -> native program.
+mod anim;
 mod pkg;
 use std::{collections::HashMap, env, fs, path::Path, process::Command};
 

@@ -1,4 +1,5 @@
 //! Horn's package manager: like pip, with parallel downloads and a cache.
+use crate::anim;
 use std::{collections::BTreeMap, env, fs, path::{Path, PathBuf}, process::Command, thread, time::Instant};
 
 const INDEX: &str = "https://raw.githubusercontent.com/palash-0977/horn-packages/main/index.txt";
@@ -88,71 +89,116 @@ fn fetch(p: &Package, dir: &Path) -> Result<bool, String> {
     Ok(cached)
 }
 
-// small "name version" files
-fn read(path: &Path, sep: &str) -> BTreeMap<String, String> {
-    fs::read_to_string(path).unwrap_or_default().lines().filter_map(|l| l.trim().split_once(sep)).map(|(a, b)| (a.into(), b.into())).collect()
+// horn.json and installed.json hold  "dependencies": { "name": "version" }
+fn block(text: &str) -> Option<(usize, usize)> {
+    let key = text.find("\"dependencies\"")?;
+    let open = key + text[key..].find('{')?;
+    let close = open + text[open..].find('}')?;
+    Some((open, close))
 }
-fn write(path: &Path, map: &BTreeMap<String, String>, sep: &str) -> Result<(), String> {
-    let text: String = map.iter().map(|(a, b)| format!("{a}{sep}{b}\n")).collect();
-    fs::write(path, text).map_err(|e| e.to_string())
+fn read(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let Ok(text) = fs::read_to_string(path) else { return Ok(BTreeMap::new()) };
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if !text.starts_with('{') || !text.ends_with('}') { return Err(format!("{} is not valid JSON", path.display())); }
+    let Some((open, close)) = block(text) else { return Ok(BTreeMap::new()) };
+    let mut map = BTreeMap::new();
+    for pair in text[open + 1..close].split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let quoted = |s: &str| s.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')).filter(|s| valid(s)).map(String::from);
+        match pair.split_once(':').and_then(|(a, b)| Some((quoted(a)?, quoted(b)?))) {
+            Some((name, version)) => { map.insert(name, version); }
+            None => return Err(format!("{}: cannot read  {pair}", path.display())),
+        }
+    }
+    Ok(map)
 }
-fn installed_file() -> PathBuf { Path::new(FOLDER).join("installed.txt") }
+// only the dependencies block is changed, so your other settings are kept
+fn write(path: &Path, map: &BTreeMap<String, String>) -> Result<(), String> {
+    let lines: Vec<String> = map.iter().map(|(a, b)| format!("    \"{a}\": \"{b}\"")).collect();
+    let deps = if lines.is_empty() { "{}".to_string() } else { format!("{{\n{}\n  }}", lines.join(",\n")) };
+    let old = fs::read_to_string(path).unwrap_or_default();
+    let old = old.trim_start_matches('\u{feff}').trim();
+    let text = match block(old) {
+        Some((open, close)) => format!("{}{deps}{}", &old[..open], &old[close + 1..]),
+        None => {
+            let rest = old.strip_prefix('{').and_then(|s| s.strip_suffix('}')).map(str::trim).unwrap_or("");
+            let comma = if rest.is_empty() { "" } else { ",\n  " };
+            format!("{{\n  \"dependencies\": {deps}{comma}{rest}\n}}")
+        }
+    };
+    fs::write(path, text + "\n").map_err(|e| e.to_string())
+}
+fn installed_file() -> PathBuf { Path::new(FOLDER).join("installed.json") }
+const PROJECT: &str = "horn.json";
 
 pub fn install(names: &[&str]) -> Result<i32, String> {
+    let quiet = names.contains(&"--quiet");
+    let names: Vec<&str> = names.iter().copied().filter(|n| *n != "--quiet").collect();
+    let names = names.as_slice();
+    let animate = !quiet && anim::on();
     let start = Instant::now();
-    let mut requirements = read(Path::new("packages.txt"), "==");
+    let mut requirements = read(Path::new(PROJECT))?;
     let from_file: Vec<String> = requirements.iter().map(|(n, v)| format!("{n}=={v}")).collect();
     let wanted: Vec<&str> = if names.is_empty() { from_file.iter().map(String::as_str).collect() } else { names.to_vec() };
     if wanted.is_empty() { return Err("nothing to install. Use  horn install <name>".into()); }
-    let all = index()?;
+    if animate { anim::banner(); }
+    let all = thread::scope(|s| {
+        let job = s.spawn(index);
+        if animate { anim::spin("Reading the package list", || job.is_finished()); }
+        job.join().unwrap_or_else(|_| Err("could not read the package list".into()))
+    })?;
     let mut picked = BTreeMap::new();
     for w in &wanted { choose(w, &all, &mut picked)?; }
     fs::create_dir_all(FOLDER).map_err(|e| e.to_string())?;
     let dir = cache()?;
     let list: Vec<&Package> = picked.values().collect();
-    let mut installed = read(&installed_file(), " ");
+    let mut installed = read(&installed_file())?;
     let mut failed = vec![];
     // up to 8 downloads at the same time
     for group in list.chunks(8) {
         let results: Vec<_> = thread::scope(|s| {
             let jobs: Vec<_> = group.iter().map(|p| s.spawn(|| fetch(p, &dir))).collect();
+            if animate {
+                let labels: Vec<String> = group.iter().map(|p| p.name.clone()).collect();
+                anim::bars(&labels, |i| jobs[i].is_finished());
+            }
             jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("download stopped".into()))).collect()
         });
         for (p, result) in group.iter().zip(results) {
             match result {
                 Ok(cached) => {
-                    println!("  + {} {}{}", p.name, p.version, if cached { " (cached)" } else { "" });
+                    if !quiet { println!("  + {} {}{}", p.name, p.version, if cached { " (cached)" } else { "" }); }
                     installed.insert(p.name.clone(), p.version.clone());
                 }
                 Err(e) => failed.push(e),
             }
         }
     }
-    write(&installed_file(), &installed, " ")?;
+    write(&installed_file(), &installed)?;
     if !failed.is_empty() { return Err(failed.join("\n")); }
     for w in names {
         let name = w.split("==").next().unwrap_or(w);
         requirements.insert(name.into(), picked[name].version.clone());
     }
-    write(Path::new("packages.txt"), &requirements, "==")?;
-    println!("Installed {} package(s) in {:.2}s", list.len(), start.elapsed().as_secs_f64());
+    write(Path::new(PROJECT), &requirements)?;
+    let message = format!("Installed {} package(s) in {:.2}s", list.len(), start.elapsed().as_secs_f64());
+    if animate { anim::finish(&message); } else { println!("{message}"); }
     Ok(0)
 }
 
 pub fn uninstall(name: &str) -> Result<i32, String> {
-    let mut installed = read(&installed_file(), " ");
+    let mut installed = read(&installed_file())?;
     if !valid(name) || installed.remove(name).is_none() { return Err(format!("'{name}' is not installed")); }
     let _ = fs::remove_file(Path::new(FOLDER).join(format!("{name}.horn")));
-    write(&installed_file(), &installed, " ")?;
-    let mut requirements = read(Path::new("packages.txt"), "==");
+    write(&installed_file(), &installed)?;
+    let mut requirements = read(Path::new(PROJECT))?;
     requirements.remove(name);
-    write(Path::new("packages.txt"), &requirements, "==")?;
+    write(Path::new(PROJECT), &requirements)?;
     println!("Removed {name}");
     Ok(0)
 }
 
 pub fn list() -> Result<i32, String> {
-    for (name, version) in read(&installed_file(), " ") { println!("{name} {version}"); }
+    for (name, version) in read(&installed_file())? { println!("{name} {version}"); }
     Ok(0)
 }
 
